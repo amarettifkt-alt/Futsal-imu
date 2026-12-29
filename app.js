@@ -177,7 +177,7 @@ async function toggleRec(solo) {
   solo = solo === true;
   if (!rec && !solo && !activeCal() && !sure($('rec'), 'Tocca ancora: non calibrato', refresh)) return msg('Sensore non calibrato in questa posizione: le direzioni saranno meno precise.');
   if (rec) {
-    if (!sure($('rec'), 'Tocca ancora per terminare', refresh)) return;
+    if (!sure($('rec'), 'Tocca ancora: fine partita', refresh)) return;
     const fin = (performance.now() - rec.t0) / 1000;
     if (rec.s.stops.length === 1 && rec.s.stops[0][1] == null) rec.s.stops = [];   // cronometro mai avviato: vale tutta la seduta
     [...rec.s.shifts, ...rec.s.stops].forEach(x => { if (x[1] == null) x[1] = fin; });
@@ -228,7 +228,7 @@ const n1 = x => x.toFixed(1).replace('.', ',');
 const el = (tag, cls, txt) => { const e = document.createElement(tag); if (cls) e.className = cls; if (txt != null) e.textContent = txt; return e; };
 function refresh() {
   $('connect').textContent = linked ? 'Scollega' : 'Collega sensore'; $('connect').disabled = !!rec;
-  $('rec').disabled = !linked && !rec; $('rec').textContent = rec ? 'Ferma e analizza' : 'Avvia registrazione'; $('rec').classList.toggle('stop', !!rec);
+  $('rec').disabled = !linked && !rec; $('rec').textContent = rec ? 'Fine partita e report' : 'Avvia registrazione'; $('rec').classList.toggle('stop', !!rec);
   document.body.classList.toggle('recording', !!rec); $('live-field').hidden = !rec; if (rec) drawField();
   const c = activeCal(); $('calib').disabled = !linked || !!rec;
   $('calstate').textContent = c ? 'Calibrato alle ' + new Date(c.at).toLocaleTimeString('it-IT', { timeStyle: 'short' }) + '. Ripeti se il sensore si sposta.' : 'Da calibrare, a sensore indossato.';
