@@ -1,0 +1,387 @@
+'use strict';
+const $ = id => document.getElementById(id), { COLS } = IMU;
+const SVC = '0000ffe5-0000-1000-8000-00805f9a34fb', NOTIFY = '0000ffe4-0000-1000-8000-00805f9a34fb', WRITE = '0000ffe9-0000-1000-8000-00805f9a34fb';
+const RATE_CODE = { 50: 0x08, 100: 0x09 };
+const GSP = n => '3480' + n + '-7185-4d5d-b431-630e7050e8f0', GSP_SVC = GSP('2252'), HRS = 'heart_rate', BATT = 'battery_service';
+// Due profili indipendenti: soglie e calibrazione non si mescolano
+const POS = { sterno: { name: 'sterno', mount: 'z' }, fascia: { name: 'fascia, dietro', mount: '-z' },
+  dorso: { name: 'T1/T2', mount: '-z' } } /* dorso: solo per rileggere vecchie sedute */, CAL_HOURS = 3;
+const thr = () => { const { acc, dec, lat, minDur, turnRate, turnAngle, impact, rest } = IMU.DEFAULTS; return { acc, dec, lat, minDur, turnRate, turnAngle, impact, rest }; };
+const fresh = () => ({ rate: 100, pos: 'fascia', prof: { sterno: thr(), fascia: thr() }, cal: {} });
+let cfg = fresh();
+try { const c = JSON.parse(localStorage.getItem('cfg2')); if (c && c.prof) { cfg = c; cfg.prof.fascia = cfg.prof.fascia || thr(); if (cfg.pos === 'dorso') cfg.pos = 'fascia'; } } catch (e) {}
+const saveCfg = () => { try { localStorage.setItem('cfg2', JSON.stringify(cfg)); } catch (e) {} };
+const posOf = s => s.pos || (s.mount === 'z' ? 'sterno' : 'dorso');
+const activeCal = () => { const c = cfg.cal[cfg.pos]; return c && Date.now() - c.at < CAL_HOURS * 3600e3 ? c : null; };
+
+/* ---------- archivio sul telefono ---------- */
+const openDB = new Promise((ok, no) => {
+  const r = indexedDB.open('futsal-imu', 1);
+  r.onupgradeneeded = () => { r.result.createObjectStore('sessions', { keyPath: 'id' }); r.result.createObjectStore('chunks', { keyPath: ['id', 'n'] }); };
+  r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error);
+});
+async function tx(store, mode, fn) {
+  const db = await openDB;
+  return new Promise((ok, no) => { const t = db.transaction(store, mode), r = fn(t.objectStore(store)); t.oncomplete = () => ok(r && r.result); t.onerror = t.onabort = () => no(t.error); });
+}
+const range = id => IDBKeyRange.bound([id, 0], [id, Infinity]);
+const saveSession = s => tx('sessions', 'readwrite', o => o.put(s));
+const saveChunk = (id, n, data, aux) => tx('chunks', 'readwrite', o => o.put({ id, n, data, aux }));
+async function loadData(id) {
+  const c = await tx('chunks', 'readonly', o => o.getAll(range(id)));
+  const join = k => { const a = c.map(x => x[k]).filter(Boolean), d = new Float32Array(a.reduce((s, x) => s + x.length, 0)); let p = 0; a.forEach(x => { d.set(x, p); p += x.length; }); return d; };
+  return { d: join('data'), aux: join('aux') };
+}
+
+/* ---------- sensore ---------- */
+let kind = 'wit', moRate = 100, gsp = null, clockOff = null, acks = {};   // kind: wit | movesense
+let device, writer, wantLink = false, linked = false, buf = [], rx = 0, latest = null, lastRx = 0;
+const state = (txt, cls) => { $('link').textContent = txt; $('link').className = 'pill ' + (cls || ''); };
+const wait = ms => new Promise(r => setTimeout(r, ms));
+async function send(b) { const v = new Uint8Array(b); return writer.writeValueWithoutResponse ? writer.writeValueWithoutResponse(v) : writer.writeValue(v); }
+// Il flusso principale porta accelerazione, giroscopio e angoli. Il resto va chiesto a parte, a bassa frequenza per non togliere banda.
+let slow = 0, asking = false;
+setInterval(async () => {
+  if (!linked || asking || kind !== 'wit') return;
+  const reg = slow % 150 === 0 ? 0x64 : slow % 150 === 1 ? 0x40 : slow % 2 ? 0x51 : 0x3A; slow++;
+  asking = true; try { await send([0xFF, 0xAA, 0x27, reg, 0x00]); } catch (e) {} asking = false;
+}, 200);
+const put = (id, vals, dec, unit) => { $(id).textContent = vals.map(x => x.toFixed(dec).replace('.', ',')).join('  ') + (unit || ''); };
+function onSlow(reg, v, now) {
+  if (reg === 0x64) { const b = v[0] / 100; $('batt').textContent = b > 3 && b < 4.5 ? b.toFixed(2).replace('.', ',') + ' V' : '–'; return; }
+  if (reg === 0x3A) put('vmag', v.slice(0, 3), 0); else if (reg === 0x51) put('vq', v.map(x => x / 32768), 2); else if (reg === 0x40) put('vtemp', [v[0] / 100], 1, ' °C'); else return;
+  if (rec) rec.aux.push((now - rec.t0) / 1000, reg, ...v);
+}
+async function link() {
+  const gatt = await device.gatt.connect();
+  if (kind === 'movesense') return linkMovesense(gatt);
+  moRate = cfg.rate; const svc = await gatt.getPrimaryService(SVC);
+  const n = await svc.getCharacteristic(NOTIFY); writer = await svc.getCharacteristic(WRITE); buf = [];
+  n.removeEventListener('characteristicvaluechanged', onData); n.addEventListener('characteristicvaluechanged', onData);
+  await n.startNotifications();
+  await send([0xFF, 0xAA, 0x69, 0x88, 0xB5]); await wait(150);           // sblocca
+  await send([0xFF, 0xAA, 0x03, RATE_CODE[cfg.rate], 0x00]); await wait(150); // frequenza (non salvata nel sensore: si reinvia a ogni connessione)
+  linked = true; slow = 0; state('Collegato', 'ok'); refresh();
+}
+// Movesense HR2: movimento dal protocollo GSP (firmware 2.3 o successivo), battito dal servizio standard
+async function linkMovesense(gatt) {
+  let svc; try { svc = await gatt.getPrimaryService(GSP_SVC); } catch (e) { throw new Error('servizio dati non trovato: aggiorna il firmware Movesense alla versione 2.3 o successiva'); }
+  const n = await svc.getCharacteristic(GSP('0002')), w = await svc.getCharacteristic(GSP('0001')); moRate = cfg.rate === 50 ? 52 : 104; gsp = IMU.movesense(10, moRate); acks = {};
+  n.removeEventListener('characteristicvaluechanged', onGsp); n.addEventListener('characteristicvaluechanged', onGsp); await n.startNotifications();
+  const cmd = b => (w.writeValueWithResponse ? w.writeValueWithResponse(b) : w.writeValue(b)), sub = p => cmd(new Uint8Array([1, 10, ...new TextEncoder().encode(p)]));
+  try { await cmd(new Uint8Array([2, 10])); await wait(100); } catch (e) {} delete acks[10];
+  await sub('/Meas/IMU6/' + moRate); for (let i = 0; i < 30 && acks[10] === undefined; i++) await wait(100);
+  if (acks[10] >= 400) throw new Error('il sensore rifiuta i dati di movimento, codice ' + acks[10]);
+  try { await subHR(gatt); } catch (e) { msg('Movimento collegato, ma il battito non è disponibile.'); }
+  try { const b = await (await gatt.getPrimaryService(BATT)).getCharacteristic('battery_level'); $('batt').textContent = (await b.readValue()).getUint8(0) + '%'; } catch (e) { $('batt').textContent = '–'; }
+  linked = true; state('Movesense collegato', 'ok'); refresh();
+}
+function onGsp(ev) {
+  const now = performance.now(), v = ev.target.value; if (v.byteLength >= 4 && v.getUint8(0) === 1) { acks[v.getUint8(1)] = v.getUint16(2, true); return; }
+  gsp.push(v).forEach(q => {
+    // orario del sensore portato sull'orologio del tablet: vale il ritardo minimo osservato, con lieve rilascio per la deriva
+    const o = now - q[0]; clockOff = clockOff === null || Math.abs(o - clockOff) > 5000 ? o : Math.min(o, clockOff + 0.001);
+    take(q.slice(1), q[0] + clockOff, now);
+  });
+}
+/* ---------- battito ---------- */
+let hrDev = null, wantHr = false, hrOn = false, bpm = 0, lastHr = 0;
+async function subHR(gatt) {
+  const c = await (await gatt.getPrimaryService(HRS)).getCharacteristic('heart_rate_measurement');
+  c.removeEventListener('characteristicvaluechanged', onHR); c.addEventListener('characteristicvaluechanged', onHR); await c.startNotifications(); hrOn = true;
+}
+function onHR(ev) {
+  const x = IMU.parseHR(ev.target.value); bpm = x.bpm; lastHr = performance.now();
+  if (rec && bpm > 0) { const t = (lastHr - rec.t0) / 1000; for (let i = 0; i === 0 || i < x.rr.length; i += 3) rec.aux.push(t, IMU.HR, bpm, x.rr[i] || 0, x.rr[i + 1] || 0, x.rr[i + 2] || 0); }
+}
+async function connectHR() {
+  if (wantHr) { if (rec) return; wantHr = hrOn = false; hrDev.gatt.disconnect(); return refresh(); }
+  if (!navigator.bluetooth) return msg('Questo browser non supporta il Bluetooth web. Apri l’app in Chrome su Android, da un indirizzo https.');
+  try {
+    hrDev = await navigator.bluetooth.requestDevice({ filters: [{ services: [HRS] }, { namePrefix: 'Polar' }], optionalServices: [HRS] });
+    hrDev.removeEventListener('gattserverdisconnected', hrLost); hrDev.addEventListener('gattserverdisconnected', hrLost);
+    await subHR(await hrDev.gatt.connect()); wantHr = true; msg('');
+  } catch (e) { wantHr = hrOn = false; if (e.name !== 'NotFoundError') msg('Fascia cardio non collegata: indossala, inumidisci gli elettrodi e riprova. (' + e.message + ')'); }
+  refresh();
+}
+async function hrLost() { hrOn = false; while (wantHr && !hrOn) { await wait(1500); if (!wantHr) break; try { await subHR(await hrDev.gatt.connect()); } catch (e) {} } refresh(); }
+async function connect() {
+  if (linked) { if (rec) return msg('Ferma prima la registrazione.'); wantLink = false; device.gatt.disconnect(); return; }
+  if (!navigator.bluetooth) return msg('Questo browser non supporta il Bluetooth web. Apri l’app in Chrome su Android, da un indirizzo https.');
+  try {
+    device = await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: 'WT' }, { namePrefix: 'Movesense' }, { services: [SVC] }], optionalServices: [SVC, GSP_SVC, HRS, BATT] });
+    kind = /^movesense/i.test(device.name || '') ? 'movesense' : 'wit'; clockOff = null;
+    device.removeEventListener('gattserverdisconnected', dropped); device.addEventListener('gattserverdisconnected', dropped);
+    wantLink = true; state('Collegamento…'); await link(); msg('');
+  } catch (e) {
+    wantLink = false; linked = false; state('Non collegato'); refresh();
+    if (e.name !== 'NotFoundError') msg('Collegamento non riuscito: chiudi l’app del produttore, che può tenere occupato il sensore, e riprova. (' + e.message + ')');
+  }
+}
+async function dropped() {
+  linked = false; refresh();
+  if (!wantLink) return state('Non collegato');
+  while (wantLink && !linked) { state('Segnale perso, riprovo…', 'bad'); await wait(1000); if (!wantLink) break; try { await link(); } catch (e) {} }
+}
+function onData(ev) {
+  const now = performance.now(), v = ev.target.value;
+  for (let i = 0; i < v.byteLength; i++) buf.push(v.getUint8(i));
+  while (buf.length >= 20) {
+    if (buf[0] !== 0x55 || (buf[1] !== 0x61 && buf[1] !== 0x71)) { buf.shift(); continue; }
+    const p = buf.splice(0, 20), s = i => (p[i] | p[i + 1] << 8) << 16 >> 16;
+    if (p[1] === 0x71) { onSlow(p[2], [s(4), s(6), s(8), s(10)], now); continue; }
+    const q = []; for (let k = 0; k < 9; k++) q.push(s(2 + 2 * k) / 32768 * (k < 3 ? 16 : k < 6 ? 2000 : 180));
+    take(q, now, now);
+  }
+}
+function take(q, t, now) {
+  rx++; latest = q; lastRx = now;
+  if (calBuf) calBuf.push(q);
+  if (rec && rec.s.kind !== 'time' && t >= rec.t0) { rec.sec.push(Math.hypot(q[0], q[1], q[2])); rec.buf.push((t - rec.t0) / 1000, ...q); rec.count++; }
+}
+
+/* ---------- calibrazione ---------- */
+let calBuf = null, calRun = 0;
+async function step(run, txt, prep, hold) {
+  for (let i = prep; i > 0; i--) { if (run !== calRun) throw 0; $('caltxt').textContent = txt; $('calnum').textContent = i; await wait(1000); }
+  if (navigator.vibrate) navigator.vibrate(100);
+  calBuf = [];
+  for (let i = hold; i > 0; i--) { if (run !== calRun) throw 0; $('caltxt').textContent = 'Fermo così'; $('calnum').textContent = i; await wait(1000); }
+  const b = calBuf; calBuf = null; if (navigator.vibrate) navigator.vibrate([100, 80, 100]); return b;
+}
+async function calibrate() {
+  const run = ++calRun, pos = cfg.pos; $('calbox').hidden = false; $('calib').disabled = true; $('rec').disabled = true; msg('');
+  try {
+    const up = await step(run, 'In piedi, schiena dritta, sguardo avanti', 4, 3), bent = await step(run, 'Piegati in avanti di circa 45°, schiena dritta', 5, 3);
+    const c = IMU.calibrate(up, bent), front = c.fwd[2] > 0;
+    cfg.cal[pos] = { ...c, at: Date.now() }; saveCfg();
+    msg(front === (pos === 'sterno') ? 'Calibrazione riuscita (' + Math.round(c.bend) + '° di inclinazione).' : 'Calibrazione salvata, ma il sensore sembra ' + (front ? 'davanti' : 'dietro') + ' o con l’etichetta verso il corpo. Controlla la posizione scelta.');
+  } catch (e) { if (e && e.message) msg('Calibrazione non riuscita. ' + e.message); }
+  calBuf = null; $('calbox').hidden = true; refresh();
+}
+
+/* ---------- registrazione ---------- */
+let rec = null, lock = null;
+async function keepAwake() { try { lock = await navigator.wakeLock.request('screen'); } catch (e) { if (rec) msg('Non riesco a tenere acceso lo schermo: disattiva lo spegnimento automatico.'); } }
+async function flush() {
+  if (!rec || !(rec.buf.length || rec.aux.length)) return;
+  const r = rec, data = new Float32Array(r.buf), aux = new Float32Array(r.aux); r.buf = []; r.aux = [];
+  try { await saveChunk(r.s.id, r.n++, data, aux); } catch (e) { msg('Errore di salvataggio: spazio esaurito? (' + (e && e.message) + ')'); }
+}
+// Conferma con un secondo tocco entro 3 secondi, senza finestre che bloccano la ricezione
+function sure(b, label, reset) {
+  if (b.dataset.sure) { delete b.dataset.sure; return true; }
+  b.dataset.sure = 1; b.textContent = label; setTimeout(() => { if (b.dataset.sure) { delete b.dataset.sure; reset(); } }, 3000); return false;
+}
+async function toggleRec(solo) {
+  solo = solo === true;
+  if (!rec && !solo && !activeCal() && !sure($('rec'), 'Tocca ancora: non calibrato', refresh)) return msg('Sensore non calibrato in questa posizione: le direzioni saranno meno precise.');
+  if (rec) {
+    if (!sure($('rec'), 'Tocca ancora per terminare', refresh)) return;
+    const fin = (performance.now() - rec.t0) / 1000;
+    if (rec.s.stops.length === 1 && rec.s.stops[0][1] == null) rec.s.stops = [];   // cronometro mai avviato: vale tutta la seduta
+    [...rec.s.shifts, ...rec.s.stops].forEach(x => { if (x[1] == null) x[1] = fin; });
+    $('rec').disabled = true; await flush(); const r = rec; rec = null;
+    r.s.end = Date.now(); r.s.marks = r.marks; await saveSession(r.s);
+    if (lock) lock.release().catch(() => {}); clearInterval(r.timer); refresh();
+    return showReport(r.s.id);
+  }
+  const s = { id: Date.now(), player: $('player').value.trim() || 'Senza nome', mass: parseFloat($('mass').value.replace(',', '.')) || 0, fcmax: parseFloat($('fcmax').value) || 0, kind: solo ? 'time' : kind, clock: !solo && kind === 'movesense' ? 'sensor' : '', rate: moRate, pos: cfg.pos, mount: POS[cfg.pos].mount, cal: solo ? null : activeCal(), marks: [], shifts: [[0, null]], stops: [[0, null, 'prepartita']] };
+  try { await saveSession(s); } catch (e) { return msg('Non posso salvare sul telefono: ' + e.message); }
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
+  rec = { s, buf: [], aux: [], undo: [], n: 0, count: 0, quiet: 0, busy: 0, sec: [], t0: performance.now(), marks: [], timer: setInterval(flush, 3000) };
+  keepAwake(); msg('Schermo acceso e app in primo piano: se blocchi il telefono la registrazione può fermarsi.'); refresh();
+}
+// Due stati indipendenti: giocatore dentro/fuori (shifts) e gioco attivo/fermo (stops). La registrazione non si ferma mai.
+const WHY = { prepartita: 'prepartita', punizione: 'punizione', rigore: 'rigore', terra: 'giocatore a terra', fuori: 'palla fuori' /* solo vecchie sedute */, timeout: 'time-out', intervallo: 'intervallo', pausa: 'pausa lunga' }; // punizione, rigore, terra, fuori: solo vecchie sedute
+const onField = () => { const a = rec.s.shifts; return !!a.length && a[a.length - 1][1] == null; };
+const stopped = () => { const a = rec.s.stops, l = a[a.length - 1]; return l && l[1] == null ? l : null; };
+function change(fn) {
+  if (!rec) return; const now = (performance.now() - rec.t0) / 1000;
+  rec.undo.push(JSON.stringify([rec.s.shifts, rec.s.stops])); if (rec.undo.length > 20) rec.undo.shift();
+  fn(now); committed();
+}
+function committed() { rec.quiet = rec.busy = 0; saveSession(rec.s).catch(() => {}); if (navigator.vibrate) navigator.vibrate(60); msg(''); drawField(); }
+const toggleField = () => change(now => { const a = rec.s.shifts; if (onField()) a[a.length - 1][1] = now; else a.push([now, null]); });
+const resume = () => { if (rec && stopped()) change(now => { stopped()[1] = now; }); };
+const stopPlay = why => { if (rec && !(stopped() && stopped()[2] === why)) change(now => { const l = stopped(); if (l) l[1] = now; rec.s.stops.push([now, null, why]); }); };
+function undo() { if (!rec || !rec.undo.length) return; [rec.s.shifts, rec.s.stops] = JSON.parse(rec.undo.pop()); committed(); }
+function drawField() {
+  const now = (performance.now() - rec.t0) / 1000, a = rec.s.shifts, l = a[a.length - 1], on = onField(), st = stopped(), t = IMU.timing(a.length ? a : [[0, 0]], rec.s.stops, now), cur = t.turns[t.turns.length - 1];
+  $('field').className = on ? 'on' : 'off'; $('fstate').textContent = on ? 'In campo' : 'In panchina'; $('fact').textContent = on ? 'Sostituzione: tocca quando esce' : 'Sostituzione: tocca quando entra';
+  $('time').textContent = clock(on ? (cur && cur.end >= now - 0.01 ? cur.eff : 0) : now - (l ? l[1] : 0));
+  $('meff').textContent = clock(t.eff); $('mfield').textContent = t.turns.length; $('mclock').textContent = clock(t.clock); $('mper').textContent = 'Gioco ' + t.period + '° tempo';
+  const pre = st && st[2] === 'prepartita';
+  $('play').className = st ? 'halt' : ''; $('pstate').textContent = pre ? 'Inizia gioco' : st ? 'Riprendi gioco' : 'Gioco in corso'; $('pwhy').textContent = pre ? 'Tocca al fischio d’inizio' : st ? 'Fermo per ' + WHY[st[2]] + ', ' + clock(now - st[0]) : 'Fermalo solo per le pause qui sotto';
+  $('play').disabled = !st; document.querySelectorAll('[data-why]').forEach(b => { b.setAttribute('aria-pressed', !!st && st[2] === b.dataset.why); b.disabled = !!pre; });
+  $('undo').disabled = !rec.undo.length;
+  $('hint').textContent = st && !pre && on && rec.busy >= 5 ? 'Si sta muovendo molto: tocca Riprendi gioco' : !st && on && rec.quiet >= 20 ? 'Fermo da ' + rec.quiet + ' s: è uscito o il gioco è fermo?' : !st && !on && rec.busy >= 8 ? 'Si sta muovendo molto: è rientrato?' : '';
+}
+function mark() { if (!rec) return; rec.marks.push((performance.now() - rec.t0) / 1000); rec.s.marks = rec.marks; saveSession(rec.s); $('mark').textContent = 'Segna evento (' + rec.marks.length + ')'; }
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && rec) keepAwake(); else flush(); });
+addEventListener('beforeunload', e => { if (rec) e.preventDefault(); });
+
+/* ---------- interfaccia ---------- */
+const msg = t => { $('msg').textContent = t; $('msg').hidden = !t; };
+const clock = s => { s = Math.max(0, Math.floor(s)); return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0'); };
+const n1 = x => x.toFixed(1).replace('.', ',');
+const el = (tag, cls, txt) => { const e = document.createElement(tag); if (cls) e.className = cls; if (txt != null) e.textContent = txt; return e; };
+function refresh() {
+  $('connect').textContent = linked ? 'Scollega' : 'Collega sensore'; $('connect').disabled = !!rec;
+  $('rec').disabled = !linked && !rec; $('rec').textContent = rec ? 'Ferma e analizza' : 'Avvia registrazione'; $('rec').classList.toggle('stop', !!rec);
+  document.body.classList.toggle('recording', !!rec); $('live-field').hidden = !rec; if (rec) drawField();
+  const c = activeCal(); $('calib').disabled = !linked || !!rec;
+  $('calstate').textContent = c ? 'Calibrato alle ' + new Date(c.at).toLocaleTimeString('it-IT', { timeStyle: 'short' }) + '. Ripeti se il sensore si sposta.' : 'Da calibrare, a sensore indossato.';
+  document.querySelectorAll('[data-pos]').forEach(b => { b.setAttribute('aria-pressed', b.dataset.pos === cfg.pos); b.disabled = !!rec || !$('calbox').hidden; });
+  $('mark').hidden = !rec; $('mark').textContent = 'Segna evento'; $('player').disabled = $('mass').disabled = $('fcmax').disabled = !!rec;
+  $('solo').hidden = linked || !!rec; $('hrc').hidden = !!rec || (linked && kind === 'movesense'); $('hrc').textContent = wantHr ? 'Scollega fascia cardio' : 'Collega fascia cardio';
+}
+let lastCount = 0, lastTick = performance.now();
+setInterval(() => {
+  const now = performance.now(), hz = (rx - lastCount) / (now - lastTick) * 1000; lastCount = rx; lastTick = now;
+  const live = latest && now - lastRx < 1500;
+  $('hz').textContent = live ? Math.round(hz) + ' Hz' : '–'; $('hz').classList.toggle('warn', !!live && hz < moRate * .9);
+  $('acc').textContent = live ? Math.hypot(latest[0], latest[1], latest[2]).toFixed(2).replace('.', ',') + ' g' : '–';
+  $('az').textContent = live ? latest[2].toFixed(2).replace('.', ',') + ' g' : '–';
+  if (live) { put('vacc', latest.slice(0, 3), 2, ' g'); put('vgyr', latest.slice(3, 6), 0, ' °/s'); if (kind === 'wit') put('vang', latest.slice(6, 9), 1, '°'); else ['vang', 'vmag', 'vq', 'vtemp'].forEach(i => $(i).textContent = '–'); }
+  const beat = hrOn && bpm > 0 && now - lastHr < 5000; $('fc').textContent = beat ? bpm : '–';
+  if (rec) {
+    const x = rec.sec; rec.sec = [];
+    if (x.length > 10) { const m = x.reduce((s, v) => s + v, 0) / x.length, sd = Math.sqrt(x.reduce((s, v) => s + (v - m) ** 2, 0) / x.length); rec.quiet = sd < 0.08 ? rec.quiet + 1 : 0; rec.busy = sd > 0.35 ? rec.busy + 1 : 0; }
+    drawField();
+  }
+  if (rec) $('got').textContent = (beat ? 'FC ' + bpm + ' bpm. ' : hrOn || wantHr ? 'FC assente. ' : '') + (rec.s.kind === 'time' ? 'Senza sensore di movimento' : 'Dati ricevuti: ' + Math.min(100, Math.round(rec.count / Math.max(1, (now - rec.t0) / 1000 * rec.s.rate) * 100)) + '%'); else $('got').textContent = 'In attesa';
+}, 1000);
+function show(v) {
+  document.querySelectorAll('main>section').forEach(s => s.hidden = s.id !== v);
+  document.querySelectorAll('nav button').forEach(b => b.setAttribute('aria-current', b.dataset.v === v || (v === 'report' && b.dataset.v === 'list') ? 'page' : 'false'));
+  if (v === 'list') renderList(); scrollTo(0, 0);
+}
+async function renderList() {
+  const all = (await tx('sessions', 'readonly', o => o.getAll())).reverse(), box = $('sessions'); box.replaceChildren();
+  if (!all.length) box.append(el('p', 'muted', 'Nessuna seduta. Registrane una, importa un file o crea la seduta demo.'));
+  all.forEach(s => {
+    const b = el('button', 'row'); b.append(el('strong', '', s.player), el('span', 'muted', new Date(s.id).toLocaleString('it-IT', { dateStyle: 'medium', timeStyle: 'short' })));
+    b.onclick = () => showReport(s.id); box.append(b);
+  });
+}
+async function store(player, d, extra) {
+  const s = { id: Date.now(), end: Date.now(), player, mass: parseFloat($('mass').value.replace(',', '.')) || 0, rate: cfg.rate, pos: cfg.pos, mount: POS[cfg.pos].mount, marks: [], ...extra };
+  await saveSession(s); await saveChunk(s.id, 0, d); showReport(s.id);
+}
+let cur = null;
+async function showReport(id) {
+  const s = await tx('sessions', 'readonly', o => o.get(id)), { d, aux } = await loadData(id);
+  const r = IMU.analyze(d, { ...thr(), ...cfg.prof[posOf(s)], rate: s.rate, mount: s.mount, cal: s.cal, shifts: s.shifts, stops: s.stops, clock: s.clock, mass: s.mass, total: s.imported || s.demo || !s.end ? 0 : (s.end - s.id) / 1000 }); cur = { s, d, aux, r }; show('report');
+  const of = t => r.events.filter(e => e.type === t), cod = of('cod'), max = (a, k) => a.length ? Math.max(...a.map(e => e[k])) : 0;
+  $('rname').textContent = s.player;
+  $('rmeta').textContent = new Date(s.id).toLocaleDateString('it-IT', { dateStyle: 'long' }) + ', durata ' + clock(r.duration) + ', ' + (s.kind === 'time' ? 'senza sensore di movimento' : (s.kind === 'movesense' ? 'Movesense, ' : '') + POS[posOf(s)].name + (s.cal ? ', calibrato' : ', non calibrato'));
+  $('flip').hidden = !!s.cal || s.kind === 'time'; $('report').classList.toggle('nomotion', s.kind === 'time'); showHeart(s, r, aux);
+  $('rdemo').hidden = !s.demo;
+  const lost = 100 - r.received * 100, q = $('rquality');
+  q.textContent = 'Dati ricevuti ' + n1(r.received * 100) + '% a ' + Math.round(r.realRate) + ' Hz, ' + r.playGaps.length + ' interruzioni in campo.' + (lost > 5 ? ' Troppi dati persi: i conteggi sono sottostimati.' : '');
+  q.classList.toggle('warn', lost > 5);
+  const A = of('acc'), D = of('dec');
+  $('nacc').textContent = A.length; $('pacc').textContent = A.length ? 'picco ' + n1(max(A, 'peak')) : '';
+  $('ndec').textContent = D.length; $('pdec').textContent = D.length ? 'picco ' + n1(max(D, 'peak')) : '';
+  const Lt = of('lat'), left = Lt.filter(e => e.dir > 0).length;
+  $('nlat').textContent = Lt.length; $('plat').textContent = left + ' sx, ' + (Lt.length - left) + ' dx';
+  const lin = r.events.filter(e => e.type !== 'cod'), rows = (id, data) => { const b = $(id); b.replaceChildren(); data.forEach(([h, ...c]) => { const tr = el('tr'); tr.append(el('th', '', h), ...c.map(x => el('td', '', x))); b.append(tr); }); };
+  rows('introws', [['Fino a 3 m/s²', 0, 3], ['3–4 m/s²', 3, 4], ['Oltre 4 m/s²', 4, 1e9]].map(([l, a, b]) => [l, ...[A, D, Lt].map(g => g.filter(e => e.peak >= a && e.peak < b).length)]));
+  rows('dirrows', r.sectors.map(x => [x.name, x.n, x.n ? n1(x.mean) : '–', x.n ? n1(x.max) : '–', n1(x.dv)]));
+  const ld = r.load, im = (a, b) => r.impacts.filter(e => e.peak >= a && e.peak < b).length, pc = x => Math.round(x * 100) + '%';
+  rows('loadrows', [['Carico totale', n1(ld.total)], ['Carico al minuto in campo', n1(ld.perMin)], ['Carico al minuto in movimento', n1(ld.perMove)], ['Minuto più intenso', n1(ld.peakMin)], ['Quota verticale', pc(ld.share[2])], ['Quota avanti-indietro', pc(ld.share[0])], ['Quota laterale', pc(ld.share[1])],
+    ['Impatti fino a 5 g', im(0, 5)], ['Impatti 5–8 g', im(5, 8)], ['Impatti oltre 8 g', im(8, 1e9)], ['Spinta orizzontale di picco', s.mass > 0 ? Math.round(max(lin, 'force')) + ' N (' + s.mass + ' kg)' : 'manca il peso']]);
+  const tm = r.time, N = r.turns.length, avg = N ? tm.eff / N : 0;
+  $('rmin').textContent = clock(tm.eff);
+  rows('minrows', [['In movimento', clock(r.move) + (tm.eff > 1 ? ' (' + Math.round(r.move / tm.eff * 100) + '%)' : '')], ...tm.periods.map((p, i) => ['In campo ' + (i + 1) + '° tempo', clock(p.eff)]), ['Quota di gioco', tm.match > 1 ? Math.round(tm.eff / tm.match * 100) + '%' : '–'], ['Turni', N], ['Turno medio', clock(avg)], ['Turno più lungo', clock(max(r.turns, 'eff'))]]);
+  const zp = x => clock(x) + (tm.eff > 1 ? ' (' + Math.round(x / tm.eff * 100) + '%)' : '');
+  rows('zonerows', [['Quasi fermo', '< ' + n1(cfg.prof[posOf(s)]?.rest || IMU.DEFAULTS.rest), zp(r.rest)], ['Lieve, cammino lento', '< 91', zp(r.zones[0])], ['Moderato', '91–414', zp(r.zones[1])], ['Intenso', '≥ 414', zp(r.zones[2])]]);
+  const groups = Object.keys(WHY).filter(k => k !== 'prepartita').map(k => [k, tm.stops.filter(x => x[2] === k)]).filter(x => x[1].length);
+  $('stopbox').hidden = !groups.length; rows('stoprows', groups.map(([k, L]) => [WHY[k][0].toUpperCase() + WHY[k].slice(1), L.length, clock(L.reduce((q, x) => q + x[1] - x[0], 0))]));
+  rows('turnrows', r.turns.map((x, i) => [(i + 1) + '° (' + x.period + 'T)', clock(x.eff), clock(x.move), ...(s.kind === 'time' ? ['–', '–', '–', '–'] : [x.acc, x.dec, x.cod, n1(x.perMin)])]));
+  if (s.kind === 'time') { document.querySelectorAll('#turnrows tr').forEach(t => { t.children[2].textContent = '–'; }); $('minrows').firstElementChild.remove(); return; }
+  drawRose(r); drawLoad(r);
+  $('ncod').textContent = cod.length; $('pcod').textContent = cod.filter(e => e.braked).length + ' con frenata';
+  const tb = $('codrows'); tb.replaceChildren();
+  [['Fino a 60°', 0, 60], ['60–120°', 60, 120], ['Oltre 120°', 120, 1e9]].forEach(([l, a, b]) => {
+    const g = cod.filter(e => e.angle >= a && e.angle < b), tr = el('tr'); tr.append(el('th', '', l), el('td', '', g.filter(e => e.side === 'sx').length), el('td', '', g.filter(e => e.side === 'dx').length)); tb.append(tr);
+  });
+  drawTimeline(r, s);
+  const ev = $('events'); ev.replaceChildren();
+  r.events.slice(0, 300).forEach(e => {
+    const li = el('li', e.type); li.append(el('time', '', clock(e.t)), el('span', '', e.type === 'cod' ? 'Cambio a ' + (e.side === 'sx' ? 'sinistra' : 'destra') : (e.type === 'acc' ? 'Accelerazione' : e.type === 'dec' ? 'Frenata' : 'Laterale') + ', ' + r.sectors[e.sector].name.toLowerCase()), el('b', '', e.type === 'cod' ? Math.round(e.angle) + '°' : n1(e.peak))); ev.append(li);
+  });
+  $('evcount').textContent = 'Elenco eventi (' + r.events.length + (r.events.length > 300 ? ', mostrati i primi 300' : '') + ')';
+}
+function showHeart(s, r, aux) {
+  const h = IMU.heart(aux, r.time, s.fcmax, r.duration); $('hrbox').hidden = !h; if (!h) return;
+  const body = (id, data) => { const b = $(id); b.replaceChildren(); data.forEach(([a, ...c]) => { const tr = el('tr'); tr.append(el('th', '', a), ...c.map(x => el('td', '', x))); b.append(tr); }); }, v = x => x == null ? '–' : Math.round(x), pc = x => s.fcmax ? ' (' + Math.round(x / s.fcmax * 100) + '%)' : '';
+  body('hrrows', [['Media in campo', h.all ? v(h.all.mean) + pc(h.all.mean) : '–'], ['Picco in campo', h.all ? v(h.all.peak) + pc(h.all.peak) : '–'], ['Tempo in campo coperto', Math.round(h.covered * 100) + '%'], ...(s.fcmax ? [['Carico cardiaco (Edwards)', n1(h.trimp)]] : [])]);
+  body('hrturns', h.turns.map((x, i) => [(i + 1) + '°', v(x.mean), v(x.peak), v(x.rec30), v(x.rec60)]));
+  $('zonebox').hidden = !s.fcmax; if (s.fcmax) body('hrzones', ['Sotto 50%', '50–60%', '60–70%', '70–80%', '80–90%', '90% e oltre'].map((n, i) => [n, clock(h.zones[i])]).reverse());
+  const { g, w, col } = canvas('hrchart', 150), T = Math.max(r.duration, 1), X = t => 34 + (w - 40) * t / T, lo = Math.floor(Math.min(...h.series.map(x => x[1])) / 10) * 10, hi = Math.ceil(Math.max(...h.series.map(x => x[1])) / 10) * 10 || 1, Y = b => 120 - 110 * (b - lo) / Math.max(10, hi - lo);
+  g.fillStyle = col('--line'); let p = 0; [...r.time.play, [T, T]].forEach(([a, b]) => { g.fillRect(X(p), 10, X(a) - X(p), 110); p = b; });
+  g.strokeStyle = col('--dec'); g.lineWidth = 2; g.beginPath(); h.series.forEach((x, i) => { const go = i && x[0] - h.series[i - 1][0] < 5 ? 'lineTo' : 'moveTo'; g[go](X(x[0]), Y(x[1])); }); g.stroke();
+  g.fillStyle = col('--muted'); g.fillText(hi, 6, 16); g.fillText(lo, 6, 122); g.fillText('00:00', 34, 142); g.textAlign = 'right'; g.fillText(clock(T), w - 6, 142);
+}
+function canvas(id, h) {
+  const c = $(id), w = c.clientWidth, k = devicePixelRatio || 1; c.width = w * k; c.height = h * k;
+  const g = c.getContext('2d'), css = getComputedStyle(document.documentElement); g.scale(k, k); g.font = '12px system-ui';
+  return { g, w, col: n => css.getPropertyValue(n).trim() };
+}
+// Raggio = somma delle variazioni di velocità in quella direzione; avanti è in alto
+function drawRose(r) {
+  const { g, w, col } = canvas('rose', 270), cx = w / 2, cy = 135, R = 98, top = Math.max(1e-6, ...r.sectors.map(x => x.dv));
+  g.strokeStyle = col('--line'); [R / 2, R].forEach(q => { g.beginPath(); g.arc(cx, cy, q, 0, 7); g.stroke(); });
+  r.sectors.forEach((x, i) => { const a = -Math.PI / 2 - i * Math.PI / 4, q = R * x.dv / top; g.fillStyle = col([0, 1, 7].includes(i) ? '--acc' : [3, 4, 5].includes(i) ? '--dec' : '--lat'); g.beginPath(); g.moveTo(cx, cy); g.arc(cx, cy, q, a - .37, a + .37); g.fill(); });
+  g.fillStyle = col('--muted'); g.textAlign = 'center'; g.fillText('Avanti', cx, 26); g.fillText('Indietro', cx, 254);
+  g.textAlign = 'right'; g.fillText('Sinistra', cx - R - 8, cy + 4); g.textAlign = 'left'; g.fillText('Destra', cx + R + 8, cy + 4);
+}
+function drawLoad(r) {
+  const { g, w, col } = canvas('loadchart', 130), B = r.load.bins, top = Math.max(1e-6, ...B), bw = (w - 12) / B.length;
+  g.fillStyle = col('--cod'); B.forEach((x, i) => { const y = 95 * x / top; g.fillRect(6 + i * bw, 105 - y, Math.max(1, Math.min(bw - 2, 40)), y); });
+  g.fillStyle = col('--line'); g.fillRect(6, 105, w - 12, 1); g.fillStyle = col('--muted'); g.fillText('1° min', 6, 122); g.textAlign = 'right'; g.fillText(B.length + '° min', w - 6, 122);
+}
+function drawTimeline(r, s) {
+  const { g, w, col } = canvas('chart', 170);
+  const T = Math.max(r.duration, 1), X = t => 6 + (w - 12) * t / T, mid = 66, top = Math.max(4, ...r.events.filter(e => e.type === 'acc' || e.type === 'dec').map(e => e.peak));
+  g.fillStyle = col('--line'); let p = 0; [...r.time.play, [T, T]].forEach(([a, b]) => { g.fillRect(X(p), 0, X(a) - X(p), 146); p = b; });
+  g.fillStyle = col('--gap'); r.gaps.forEach(x => g.fillRect(X(x.t), 0, Math.max(1, X(x.t + x.dur) - X(x.t)), 146));
+  g.fillStyle = col('--line'); g.fillRect(6, mid, w - 12, 1); g.fillRect(6, 146, w - 12, 1);
+  r.events.forEach(e => {
+    if (e.type === 'lat') return;
+    if (e.type === 'cod') { g.fillStyle = col('--cod'); g.beginPath(); g.arc(X(e.t), 136, 3, 0, 7); g.fill(); return; }
+    const y = e.peak / top * 58; g.fillStyle = col(e.type === 'acc' ? '--acc' : '--dec'); g.fillRect(X(e.t) - 1, e.type === 'acc' ? mid - y : mid + 1, 2.5, y);
+  });
+  g.fillStyle = col('--muted'); r.still.forEach(x => r.time.play.forEach(([a, b]) => { const p = Math.max(a, x.t), q = Math.min(b, x.t + x.dur); if (q > p) g.fillRect(X(p), 142, Math.max(1, X(q) - X(p)), 4); }));
+  g.fillStyle = col('--ink'); (s.marks || []).forEach(t => g.fillRect(X(t), 0, 1, 146));
+  g.fillStyle = col('--muted'); g.fillText('00:00', 6, 163); g.textAlign = 'right'; g.fillText(clock(T), w - 6, 163);
+}
+async function exportCSV() {
+  const name = 'futsal-imu_' + cur.s.player.replace(/[^\p{L}\d]+/gu, '-') + '_' + cur.s.id, a = el('a');
+  const head = '# giocatore=' + cur.s.player + ' Hz=' + cur.s.rate + ' posizione=' + POS[posOf(cur.s)].name + ' sensore=' + (cur.s.kind || 'wit') + ' avanti=' + (cur.s.cal ? cur.s.cal.fwd.map(x => x.toFixed(4)).join(' ') : cur.s.mount) + ' peso_kg=' + (cur.s.mass || '') + ' FCmax=' + (cur.s.fcmax || '') + ' segni_s=' + (cur.s.marks || []).map(x => x.toFixed(2)).join(' ') + ' turni_s=' + (cur.s.shifts || []).map(([a, b]) => a.toFixed(1) + '-' + (b == null ? '' : b.toFixed(1))).join(' ') + ' interruzioni_s=' + (cur.s.stops || []).map(([a, b, r]) => r + ':' + a.toFixed(1) + '-' + (b == null ? '' : b.toFixed(1))).join(' ') + '\n';
+  a.href = URL.createObjectURL(new Blob([head, ...IMU.toCSV(cur.d, cur.aux)], { type: 'text/csv' })); a.download = name + '.csv'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+}
+async function remove() {
+  const b = $('delete'); if (!sure(b, 'Tocca ancora per eliminare', () => { b.textContent = 'Elimina'; })) return; b.textContent = 'Elimina';
+  await tx('chunks', 'readwrite', o => o.delete(range(cur.s.id))); await tx('sessions', 'readwrite', o => o.delete(cur.s.id)); show('list');
+}
+function initSettings() {
+  document.querySelectorAll('[data-cfg]').forEach(i => {
+    const k = i.dataset.cfg, box = () => k === 'rate' ? cfg : cfg.prof[$('profile').value]; i.value = box()[k] ?? IMU.DEFAULTS[k];
+    i.onchange = () => { const v = parseFloat(i.value); if (!(v > 0)) { i.value = box()[k]; return; } box()[k] = v; saveCfg(); };
+  });
+}
+$('connect').onclick = connect; $('rec').onclick = () => toggleRec(); $('mark').onclick = mark; $('solo').onclick = () => toggleRec(true); $('hrc').onclick = connectHR; $('field').onclick = toggleField; $('play').onclick = resume; $('undo').onclick = undo; document.querySelectorAll('[data-why]').forEach(b => b.onclick = () => stopPlay(b.dataset.why)); $('export').onclick = exportCSV; $('delete').onclick = remove;
+$('flip').onclick = async () => { cur.s.pos = posOf(cur.s) === 'sterno' ? 'fascia' : 'sterno'; cur.s.mount = POS[cur.s.pos].mount; await saveSession(cur.s); showReport(cur.s.id); };
+$('demo').onclick = () => store('Demo', IMU.simulate(10, cfg.rate, [[70, 85], [150, 158], [330, 345], [540, 556]]).data, { demo: true, mass: 70, pos: 'fascia', mount: '-z', shifts: [[0, 200], [290, 430], [500, 600]], stops: [[0, 4, 'prepartita'], [240, 300, 'intervallo'], [360, 385, 'timeout'], [395, 430, 'pausa']] });
+$('file').onchange = async e => { const f = e.target.files[0]; if (!f) return; $('lmsg').hidden = true; try { const d = IMU.parseText(await f.text(), cfg.rate), n = d.length / COLS, hz = Math.max(1, Math.round((n - 1) / (d[(n - 1) * COLS] || 1))); await store(f.name.replace(/\.\w+$/, ''), d, { imported: true, rate: Math.abs(hz - cfg.rate) < cfg.rate * .3 ? cfg.rate : hz }); msg(hz < 40 ? 'File registrato a circa ' + hz + ' Hz: troppo pochi per un’analisi affidabile.' : ''); } catch (x) { $('lmsg').textContent = x.message; $('lmsg').hidden = false; } e.target.value = ''; };
+$('reset').onclick = () => { cfg.prof[$('profile').value] = thr(); saveCfg(); initSettings(); };
+$('profile').value = cfg.pos; $('profile').onchange = initSettings;
+$('calib').onclick = calibrate; $('calstop').onclick = () => { calRun++; };
+document.querySelectorAll('[data-pos]').forEach(b => b.onclick = () => { cfg.pos = b.dataset.pos; $('profile').value = cfg.pos; initSettings(); saveCfg(); refresh(); });
+document.querySelectorAll('nav button').forEach(b => b.onclick = () => show(b.dataset.v));
+initSettings(); refresh(); show('live');
+let rz; addEventListener('resize', () => { clearTimeout(rz); rz = setTimeout(() => { if (cur && !$('report').hidden) { showHeart(cur.s, cur.r, cur.aux); if (cur.s.kind !== 'time') { drawRose(cur.r); drawLoad(cur.r); drawTimeline(cur.r, cur.s); } } }, 150); });
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
