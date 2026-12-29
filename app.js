@@ -217,7 +217,25 @@ function drawField() {
   $('undo').disabled = !rec.undo.length;
   $('hint').textContent = st && !pre && on && rec.busy >= 5 ? 'Si sta muovendo molto: tocca Riprendi gioco' : !st && on && rec.quiet >= 20 ? 'Fermo da ' + rec.quiet + ' s: è uscito o il gioco è fermo?' : !st && !on && rec.busy >= 8 ? 'Si sta muovendo molto: è rientrato?' : '';
 }
-function mark() { if (!rec) return; rec.marks.push((performance.now() - rec.t0) / 1000); rec.s.marks = rec.marks; saveSession(rec.s); $('mark').textContent = 'Segna evento (' + rec.marks.length + ')'; }
+// Eventi: l'istante è quello del primo tocco, il tipo si sceglie dopo. Senza scelta entro 8 secondi resta un segno semplice.
+const EVT = { golfatto: 'Gol fatto', golsubito: 'Gol subito', tiro: 'Tiro', colpo: 'Colpo o fastidio' };
+const evOf = m => typeof m === 'number' ? { t: m, k: '' } : m;      // le vecchie sedute hanno solo l'orario
+let evTimer = 0;
+function mark() {
+  if (!rec) return; rec.marks.push({ t: (performance.now() - rec.t0) / 1000, k: '' }); saveMarks();
+  $('evbox').hidden = false; $('evask').textContent = 'Che cosa è successo?'; clearTimeout(evTimer); evTimer = setTimeout(closeEv, 8000); refresh();
+}
+function saveMarks() { rec.s.marks = rec.marks; saveSession(rec.s).catch(() => {}); }
+function closeEv() { clearTimeout(evTimer); $('evbox').hidden = true; refresh(); }
+function choose(k) { if (rec && rec.marks.length) { if (k === 'annulla') rec.marks.pop(); else rec.marks[rec.marks.length - 1].k = k; saveMarks(); if (navigator.vibrate) navigator.vibrate(60); } closeEv(); }
+function showMarks(s, r) {
+  const L = (s.marks || []).map(evOf), b = $('evrows'); $('evcard').hidden = !L.length; b.replaceChildren();
+  L.forEach((m, i) => {
+    const t = IMU.timing(s.shifts, s.stops, m.t), n = r.time.turns.findIndex(x => m.t >= x.start && m.t <= x.end), cur = t.turns[t.turns.length - 1], tr = el('tr'), del = el('button', 'del', 'Togli'), td = el('td');
+    del.onclick = async () => { if (!sure(del, 'Sicuro?', () => { del.textContent = 'Togli'; })) return; s.marks.splice(i, 1); await saveSession(s); showReport(s.id); }; td.append(del);
+    tr.append(el('th', '', EVT[m.k] || 'Segno'), el('td', '', t.period + 'T ' + clock(t.clock)), el('td', '', n >= 0 ? (n + 1) + '°, dopo ' + clock(cur ? cur.eff : 0) : 'in panchina'), td); b.append(tr);
+  });
+}
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && rec) keepAwake(); else flush(); });
 addEventListener('beforeunload', e => { if (rec) e.preventDefault(); });
 
@@ -233,7 +251,8 @@ function refresh() {
   const c = activeCal(); $('calib').disabled = !linked || !!rec;
   $('calstate').textContent = c ? 'Calibrato alle ' + new Date(c.at).toLocaleTimeString('it-IT', { timeStyle: 'short' }) + '. Ripeti se il sensore si sposta.' : 'Da calibrare, a sensore indossato.';
   document.querySelectorAll('[data-pos]').forEach(b => { b.setAttribute('aria-pressed', b.dataset.pos === cfg.pos); b.disabled = !!rec || !$('calbox').hidden; });
-  $('mark').hidden = !rec; $('mark').textContent = 'Segna evento'; $('player').disabled = $('mass').disabled = $('fcmax').disabled = !!rec;
+  const ask = !!rec && !$('evbox').hidden; if (!rec) $('evbox').hidden = true; $('mark').hidden = !rec || ask; $('rec').hidden = ask;
+  $('mark').textContent = 'Segna evento' + (rec && rec.marks.length ? ' (' + rec.marks.length + ')' : ''); $('player').disabled = $('mass').disabled = $('fcmax').disabled = !!rec;
   $('solo').hidden = linked || !!rec; $('hrc').hidden = !!rec || (linked && kind === 'movesense'); $('hrc').textContent = wantHr ? 'Scollega fascia cardio' : 'Collega fascia cardio';
 }
 let lastCount = 0, lastTick = performance.now();
@@ -276,7 +295,7 @@ async function showReport(id) {
   const of = t => r.events.filter(e => e.type === t), cod = of('cod'), max = (a, k) => a.length ? Math.max(...a.map(e => e[k])) : 0;
   $('rname').textContent = s.player;
   $('rmeta').textContent = new Date(s.id).toLocaleDateString('it-IT', { dateStyle: 'long' }) + ', durata ' + clock(r.duration) + ', ' + (s.kind === 'time' ? 'senza sensore di movimento' : (s.kind === 'movesense' ? 'Movesense, ' : '') + POS[posOf(s)].name + (s.cal ? ', calibrato' : ', non calibrato'));
-  $('flip').hidden = !!s.cal || s.kind === 'time'; $('report').classList.toggle('nomotion', s.kind === 'time'); showHeart(s, r, aux);
+  $('flip').hidden = !!s.cal || s.kind === 'time'; $('report').classList.toggle('nomotion', s.kind === 'time'); showHeart(s, r, aux); showMarks(s, r);
   $('rdemo').hidden = !s.demo;
   const lost = 100 - r.received * 100, q = $('rquality');
   q.textContent = 'Dati ricevuti ' + n1(r.received * 100) + '% a ' + Math.round(r.realRate) + ' Hz, ' + r.playGaps.length + ' interruzioni in campo.' + (lost > 5 ? ' Troppi dati persi: i conteggi sono sottostimati.' : '');
@@ -355,12 +374,12 @@ function drawTimeline(r, s) {
     const y = e.peak / top * 58; g.fillStyle = col(e.type === 'acc' ? '--acc' : '--dec'); g.fillRect(X(e.t) - 1, e.type === 'acc' ? mid - y : mid + 1, 2.5, y);
   });
   g.fillStyle = col('--muted'); r.still.forEach(x => r.time.play.forEach(([a, b]) => { const p = Math.max(a, x.t), q = Math.min(b, x.t + x.dur); if (q > p) g.fillRect(X(p), 142, Math.max(1, X(q) - X(p)), 4); }));
-  g.fillStyle = col('--ink'); (s.marks || []).forEach(t => g.fillRect(X(t), 0, 1, 146));
+  g.fillStyle = col('--ink'); (s.marks || []).map(evOf).forEach(m => g.fillRect(X(m.t), 0, 1, 146));
   g.fillStyle = col('--muted'); g.fillText('00:00', 6, 163); g.textAlign = 'right'; g.fillText(clock(T), w - 6, 163);
 }
 async function exportCSV() {
   const name = 'futsal-imu_' + cur.s.player.replace(/[^\p{L}\d]+/gu, '-') + '_' + cur.s.id, a = el('a');
-  const head = '# giocatore=' + cur.s.player + ' Hz=' + cur.s.rate + ' posizione=' + POS[posOf(cur.s)].name + ' sensore=' + (cur.s.kind || 'wit') + ' avanti=' + (cur.s.cal ? cur.s.cal.fwd.map(x => x.toFixed(4)).join(' ') : cur.s.mount) + ' peso_kg=' + (cur.s.mass || '') + ' FCmax=' + (cur.s.fcmax || '') + ' segni_s=' + (cur.s.marks || []).map(x => x.toFixed(2)).join(' ') + ' turni_s=' + (cur.s.shifts || []).map(([a, b]) => a.toFixed(1) + '-' + (b == null ? '' : b.toFixed(1))).join(' ') + ' interruzioni_s=' + (cur.s.stops || []).map(([a, b, r]) => r + ':' + a.toFixed(1) + '-' + (b == null ? '' : b.toFixed(1))).join(' ') + '\n';
+  const head = '# giocatore=' + cur.s.player + ' Hz=' + cur.s.rate + ' posizione=' + POS[posOf(cur.s)].name + ' sensore=' + (cur.s.kind || 'wit') + ' avanti=' + (cur.s.cal ? cur.s.cal.fwd.map(x => x.toFixed(4)).join(' ') : cur.s.mount) + ' peso_kg=' + (cur.s.mass || '') + ' FCmax=' + (cur.s.fcmax || '') + ' segni_s=' + (cur.s.marks || []).map(m => evOf(m).t.toFixed(2)).join(' ') + ' eventi=' + (cur.s.marks || []).map(evOf).map(m => (m.k || 'segno') + ':' + m.t.toFixed(2)).join(' ') + ' turni_s=' + (cur.s.shifts || []).map(([a, b]) => a.toFixed(1) + '-' + (b == null ? '' : b.toFixed(1))).join(' ') + ' interruzioni_s=' + (cur.s.stops || []).map(([a, b, r]) => r + ':' + a.toFixed(1) + '-' + (b == null ? '' : b.toFixed(1))).join(' ') + '\n';
   a.href = URL.createObjectURL(new Blob([head, ...IMU.toCSV(cur.d, cur.aux)], { type: 'text/csv' })); a.download = name + '.csv'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 60000);
 }
 async function remove() {
@@ -373,7 +392,7 @@ function initSettings() {
     i.onchange = () => { const v = parseFloat(i.value); if (!(v > 0)) { i.value = box()[k]; return; } box()[k] = v; saveCfg(); };
   });
 }
-$('connect').onclick = connect; $('rec').onclick = () => toggleRec(); $('mark').onclick = mark; $('solo').onclick = () => toggleRec(true); $('hrc').onclick = connectHR; $('field').onclick = toggleField; $('play').onclick = resume; $('undo').onclick = undo; document.querySelectorAll('[data-why]').forEach(b => b.onclick = () => stopPlay(b.dataset.why)); $('export').onclick = exportCSV; $('delete').onclick = remove;
+$('connect').onclick = connect; $('rec').onclick = () => toggleRec(); $('mark').onclick = mark; document.querySelectorAll('[data-ev]').forEach(b => b.onclick = () => choose(b.dataset.ev)); $('solo').onclick = () => toggleRec(true); $('hrc').onclick = connectHR; $('field').onclick = toggleField; $('play').onclick = resume; $('undo').onclick = undo; document.querySelectorAll('[data-why]').forEach(b => b.onclick = () => stopPlay(b.dataset.why)); $('export').onclick = exportCSV; $('delete').onclick = remove;
 $('flip').onclick = async () => { cur.s.pos = posOf(cur.s) === 'sterno' ? 'fascia' : 'sterno'; cur.s.mount = POS[cur.s.pos].mount; await saveSession(cur.s); showReport(cur.s.id); };
 $('demo').onclick = () => store('Demo', IMU.simulate(10, cfg.rate, [[70, 85], [150, 158], [330, 345], [540, 556]]).data, { demo: true, mass: 70, pos: 'fascia', mount: '-z', shifts: [[0, 200], [290, 430], [500, 600]], stops: [[0, 4, 'prepartita'], [240, 300, 'intervallo'], [360, 385, 'timeout'], [395, 430, 'pausa']] });
 $('file').onchange = async e => { const f = e.target.files[0]; if (!f) return; $('lmsg').hidden = true; try { const d = IMU.parseText(await f.text(), cfg.rate), n = d.length / COLS, hz = Math.max(1, Math.round((n - 1) / (d[(n - 1) * COLS] || 1))); await store(f.name.replace(/\.\w+$/, ''), d, { imported: true, rate: Math.abs(hz - cfg.rate) < cfg.rate * .3 ? cfg.rate : hz }); msg(hz < 40 ? 'File registrato a circa ' + hz + ' Hz: troppo pochi per un’analisi affidabile.' : ''); } catch (x) { $('lmsg').textContent = x.message; $('lmsg').hidden = false; } e.target.value = ''; };
