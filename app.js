@@ -1,5 +1,5 @@
 'use strict';
-const VERSION = 22;   // uguale al numero in sw.js
+const VERSION = 23;   // uguale al numero in sw.js
 const $ = id => document.getElementById(id), { COLS } = IMU;
 const SVC = '0000ffe5-0000-1000-8000-00805f9a34fb', NOTIFY = '0000ffe4-0000-1000-8000-00805f9a34fb', WRITE = '0000ffe9-0000-1000-8000-00805f9a34fb';
 const RATE_CODE = { 50: 0x08, 100: 0x09 };
@@ -50,15 +50,40 @@ setInterval(async () => {
   asking = true; try { await send([0xFF, 0xAA, 0x27, reg, 0x00]); } catch (e) {} asking = false;
 }, 200);
 const put = (id, vals, dec, unit) => { $(id).textContent = vals.map(x => x.toFixed(dec).replace('.', ',')).join('  ') + (unit || ''); };
+/* ---------- batteria WitMotion ---------- */
+// Sotto 3,93 V: soglie del manuale. Sopra, il manuale dice quasi subito 100%: qui la scala prosegue fino a 4,18 V per non illudere.
+const BVOLT = [[3.4, 0], [3.5, 5], [3.68, 10], [3.7, 15], [3.73, 20], [3.77, 30], [3.79, 40], [3.82, 50], [3.87, 60], [3.93, 75], [4, 82], [4.1, 92], [4.18, 100]];
+const BFULL = 6;   // ore a piena carica finché non c'è una misura propria: 130 mAh / 21 mA, l'assorbimento più alto dichiarato
+let bseen = [], bseg = null, bwarn = false;
+function battPct(v) { for (let i = 1; i < BVOLT.length; i++) { const [a, p] = BVOLT[i - 1], [b, q] = BVOLT[i]; if (v < b) return v <= a ? p : p + (q - p) * (v - a) / (b - a); } return 100; }
+function battLog() { try { const o = JSON.parse(localStorage.getItem('battlog')); if (o && o.h >= 0 && o.d >= 0) return o; } catch (e) {} return { h: 0, d: 0 }; }
+function battLife() { const o = battLog(); return o.d >= 20 ? { h: Math.min(14, Math.max(2, o.h / o.d * 100)), own: true } : { h: BFULL, own: false }; }
+const hText = h => { const m = Math.floor(h * 4) * 15; return m < 15 ? 'meno di 15 min' : (m >= 60 ? Math.floor(m / 60) + ' h' + (m % 60 ? ' ' + m % 60 : '') : m + ' min'); };
+function battery(v) {
+  if (!(v > 3 && v < 4.5)) { $('batt').textContent = '–'; $('battnote').hidden = $('autobox').hidden = true; return; }
+  bseen.push(v); if (bseen.length > 5) bseen.shift();
+  const p = battPct([...bseen].sort((a, b) => a - b)[bseen.length >> 1]), now = Date.now();
+  // durata reale: ore collegate e punti persi, sommati tra le sedute; se risale è stata ricaricata
+  if (bseen.length === 5) {
+    if (!bseg || p > bseg.p + 5) bseg = { t: now, p };
+    else if (bseg.p - p >= 5) { const o = battLog(); let h = o.h + (now - bseg.t) / 3.6e6, d = o.d + bseg.p - p; if (d > 200) { h /= 2; d /= 2; } localStorage.setItem('battlog', JSON.stringify({ h, d })); bseg = { t: now, p }; }
+  }
+  const life = battLife(), left = life.h * p / 100;
+  $('batt').textContent = Math.round(p) + '%'; $('autobox').hidden = false; $('auto').textContent = hText(left).replace('meno di', '<');
+  $('batt').classList.toggle('low', left < 2); $('battnote').hidden = left >= 2; $('battnote').className = 'warn'; $('battnote').textContent = 'Ricarica il sensore prima di una partita.';
+  $('autonote').textContent = 'Autonomia: ' + (life.own ? 'stimata sui consumi del tuo sensore.' : 'stima prudente, 6 ore a piena carica. Si corregge con l’uso.');
+  if (rec && left < 0.5 && !bwarn) { bwarn = true; msg('Batteria del sensore quasi scarica: ' + Math.round(p) + '%, ' + hText(left) + '.'); }
+  if (left > 1) bwarn = false;
+}
 let diag = {};
 function onSlow(reg, v, now) {
   if (reg === 0x1F) { diag.band = v[0]; return; } if (reg === 0x64) diag.batt = v[0];
-  if (reg === 0x64) { const b = v[0] / 100; $('batt').textContent = b > 3 && b < 4.5 ? b.toFixed(2).replace('.', ',') + ' V' : 'grezzo ' + v[0]; return; }
+  if (reg === 0x64) { battery(v[0] / 100); return; }
   if (reg === 0x3A) put('vmag', v.slice(0, 3), 0); else if (reg === 0x51) put('vq', v.map(x => x / 32768), 2); else if (reg === 0x40) put('vtemp', [v[0] / 100], 1, ' °C'); else return;
   if (rec) rec.aux.push((now - rec.t0) / 1000, reg, ...v);
 }
 async function link() {
-  const gatt = await device.gatt.connect();
+  const gatt = await device.gatt.connect(); bseen = []; bseg = null; $('battnote').hidden = $('autobox').hidden = true;
   if (kind === 'movesense') return linkMovesense(gatt);
   moRate = cfg.rate; const svc = await gatt.getPrimaryService(SVC);
   const n = await svc.getCharacteristic(NOTIFY); writer = await svc.getCharacteristic(WRITE); buf = [];
@@ -391,9 +416,13 @@ function refresh() {
   const c = activeCal(); $('calib').disabled = !linked || !!rec;
   $('calstate').textContent = c ? 'Calibrato alle ' + new Date(c.at).toLocaleTimeString('it-IT', { timeStyle: 'short' }) + '. Ripeti se il sensore si sposta.' : 'Da calibrare, a sensore indossato.';
   document.querySelectorAll('[data-pos]').forEach(b => { b.setAttribute('aria-pressed', b.dataset.pos === cfg.pos); b.disabled = !!rec || !$('calbox').hidden; });
-  const ask = !!rec && !$('evbox').hidden; if (!rec) $('evbox').hidden = true; $('mark').hidden = !rec || ask; $('rec').hidden = ask;
+  const ask = !!rec && !$('evbox').hidden; if (!rec) $('evbox').hidden = true; $('mark').hidden = !rec || ask; $('rec').hidden = ask || (!rec && !linked);
   $('mark').textContent = 'Segna evento' + (rec && rec.marks.length ? ' (' + rec.marks.length + ')' : ''); $('player').disabled = $('mass').disabled = $('born').disabled = !!rec;
   $('connect').disabled = !!rec && (linked || wantLink); $('solo').hidden = linked || !!rec; $('hrc').hidden = !!rec || (linked && kind === 'movesense'); $('hrc').textContent = wantHr ? 'Scollega fascia cardio' : 'Collega fascia cardio';
+  // un solo pulsante pieno alla volta: il prossimo passo
+  $('connect').className = linked ? 'quiet' : 'go'; $('calib').className = linked && !c ? 'go' : ''; $('rec').classList.toggle('go', !rec && linked && !!c); $('got').hidden = !rec;
+  $('cells').hidden = !linked && !hrOn; $('fcbox').hidden = !hrOn && !wantHr; if (!linked) $('battnote').hidden = true;
+  $('next').textContent = !linked ? (wantLink ? 'Tieni il sensore acceso e vicino.' : 'Accendi il sensore e collegalo.') : !c ? 'Fai indossare il sensore, poi calibra.' : 'Pronto. Avvia la registrazione prima del fischio d’inizio.';
 }
 let lastRx0 = 0, lastCount = 0, lastTick = Date.now();
 setInterval(() => {

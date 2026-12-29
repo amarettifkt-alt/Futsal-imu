@@ -1,4 +1,4 @@
-FUTSAL IMU, versione 22 - installazione
+FUTSAL IMU, versione 23 - installazione
 1. Pubblica tutti i file di questa cartella su un sito https (GitHub Pages, Netlify o simili). Aprendo index.html dai file del tablet il Bluetooth non funziona.
 2. Apri l'indirizzo in Chrome su Android, poi menu > Installa app.
 3. Chiudi le app dei produttori (WitMotion, Movesense, Polar) prima di collegare i sensori.
