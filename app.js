@@ -48,7 +48,7 @@ setInterval(async () => {
 }, 200);
 const put = (id, vals, dec, unit) => { $(id).textContent = vals.map(x => x.toFixed(dec).replace('.', ',')).join('  ') + (unit || ''); };
 function onSlow(reg, v, now) {
-  if (reg === 0x64) { const b = v[0] / 100; $('batt').textContent = b > 3 && b < 4.5 ? b.toFixed(2).replace('.', ',') + ' V' : '–'; return; }
+  if (reg === 0x64) { const b = v[0] / 100; $('batt').textContent = b > 3 && b < 4.5 ? b.toFixed(2).replace('.', ',') + ' V' : 'grezzo ' + v[0]; return; }
   if (reg === 0x3A) put('vmag', v.slice(0, 3), 0); else if (reg === 0x51) put('vq', v.map(x => x / 32768), 2); else if (reg === 0x40) put('vtemp', [v[0] / 100], 1, ' °C'); else return;
   if (rec) rec.aux.push((now - rec.t0) / 1000, reg, ...v);
 }
@@ -208,7 +208,7 @@ const stopPlay = why => { if (rec && !(stopped() && stopped()[2] === why)) chang
 function undo() { if (!rec || !rec.undo.length) return; [rec.s.shifts, rec.s.stops] = JSON.parse(rec.undo.pop()); committed(); }
 function drawField() {
   const now = (performance.now() - rec.t0) / 1000, a = rec.s.shifts, l = a[a.length - 1], on = onField(), st = stopped(), t = IMU.timing(a.length ? a : [[0, 0]], rec.s.stops, now), cur = t.turns[t.turns.length - 1];
-  $('field').className = on ? 'on' : 'off'; $('fstate').textContent = on ? 'In campo' : 'In panchina'; $('fact').textContent = on ? 'Sostituzione: tocca quando esce' : 'Sostituzione: tocca quando entra';
+  $('field').className = on ? 'on' : 'off'; $('fstate').textContent = on ? 'In campo' : 'In panchina'; $('fact').textContent = on ? '⇄  Sostituzione: ESCE' : '⇄  Sostituzione: ENTRA';
   $('time').textContent = clock(on ? (cur && cur.end >= now - 0.01 ? cur.eff : 0) : now - (l ? l[1] : 0));
   $('meff').textContent = clock(t.eff); $('mfield').textContent = t.turns.length; $('mclock').textContent = clock(t.clock); $('mper').textContent = 'Gioco ' + t.period + '° tempo';
   const pre = st && st[2] === 'prepartita';

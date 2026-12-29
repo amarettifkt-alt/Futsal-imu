@@ -57,6 +57,9 @@ body.recording{padding:0}.recording main{padding:16px 24px;max-width:none}.recor
 @media(min-width:900px) and (min-height:600px) and (max-height:720px) and (orientation:landscape){
 .recording #live-field{gap:8px;grid-template:"mins mins" auto "field play" 76px "field why" 1fr "hint undo" auto/1fr 1.15fr}.mins b{font-size:32px}.why{gap:8px}.why button{font-size:18px;padding:0 6px}#play{min-height:0}#pstate{font-size:21px}#hint{font-size:16px}#undo,.recording #rec,.recording #mark{min-height:48px}
 }
+#fact{margin-top:12px;padding:14px 22px;border-radius:12px;font-weight:700!important;font-size:20px!important;background:var(--bg);color:var(--ink);box-shadow:0 2px 0 rgba(0,0,0,.35)}#field.off #fact{background:var(--acc);color:var(--bg)}#field:active{transform:scale(.985)}
+@media(min-width:720px) and (min-height:600px){#fact{font-size:26px!important;padding:18px 32px}#time{font-size:min(17vh,12vw,150px)}}
+@media(min-width:900px) and (max-height:720px){#fact{font-size:21px!important;padding:12px 22px;margin-top:6px}#fstate{font-size:28px}}
 </style></head><body><main>
 <section id="live"><header><h1>Futsal IMU</h1><span id="link" class="pill" role="status">Non collegato</span></header>
 <p id="msg" class="note" role="alert" hidden></p>
