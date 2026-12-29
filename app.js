@@ -1,5 +1,5 @@
 'use strict';
-const VERSION = 21;   // uguale al numero in sw.js
+const VERSION = 22;   // uguale al numero in sw.js
 const $ = id => document.getElementById(id), { COLS } = IMU;
 const SVC = '0000ffe5-0000-1000-8000-00805f9a34fb', NOTIFY = '0000ffe4-0000-1000-8000-00805f9a34fb', WRITE = '0000ffe9-0000-1000-8000-00805f9a34fb';
 const RATE_CODE = { 50: 0x08, 100: 0x09 };
@@ -46,11 +46,13 @@ async function send(b) { const v = new Uint8Array(b); return writer.writeValueWi
 let slow = 0, asking = false;
 setInterval(async () => {
   if (!linked || asking || kind !== 'wit') return;
-  const reg = slow % 150 === 0 ? 0x64 : slow % 150 === 1 ? 0x40 : slow % 2 ? 0x51 : 0x3A; slow++;
+  const reg = slow % 150 === 0 ? 0x64 : slow % 150 === 1 ? 0x40 : slow % 150 === 2 ? 0x1F : slow % 2 ? 0x51 : 0x3A; slow++;
   asking = true; try { await send([0xFF, 0xAA, 0x27, reg, 0x00]); } catch (e) {} asking = false;
 }, 200);
 const put = (id, vals, dec, unit) => { $(id).textContent = vals.map(x => x.toFixed(dec).replace('.', ',')).join('  ') + (unit || ''); };
+let diag = {};
 function onSlow(reg, v, now) {
+  if (reg === 0x1F) { diag.band = v[0]; return; } if (reg === 0x64) diag.batt = v[0];
   if (reg === 0x64) { const b = v[0] / 100; $('batt').textContent = b > 3 && b < 4.5 ? b.toFixed(2).replace('.', ',') + ' V' : 'grezzo ' + v[0]; return; }
   if (reg === 0x3A) put('vmag', v.slice(0, 3), 0); else if (reg === 0x51) put('vq', v.map(x => x / 32768), 2); else if (reg === 0x40) put('vtemp', [v[0] / 100], 1, ' °C'); else return;
   if (rec) rec.aux.push((now - rec.t0) / 1000, reg, ...v);
@@ -63,6 +65,7 @@ async function link() {
   n.removeEventListener('characteristicvaluechanged', onData); n.addEventListener('characteristicvaluechanged', onData);
   await n.startNotifications();
   await send([0xFF, 0xAA, 0x69, 0x88, 0xB5]); await wait(150);           // sblocca
+  await send([0xFF, 0xAA, 0x1F, 0x01, 0x00]); await wait(150);           // banda 188 Hz: con quella di fabbrica il sensore ripete gli stessi valori
   await send([0xFF, 0xAA, 0x03, RATE_CODE[cfg.rate], 0x00]); await wait(150); // frequenza (non salvata nel sensore: si reinvia a ogni connessione)
   linked = true; slow = 0; state('Collegato', 'ok'); refresh();
 }
@@ -137,7 +140,9 @@ function onData(ev) {
     take(q, now, now);
   }
 }
+let freshN = 0, freshLast = null;
 function take(q, t, now) {
+  if (!freshLast || q.slice(0, 6).some((x, i) => x !== freshLast[i])) freshN++; freshLast = q;
   rx++; latest = q; lastRx = now;
   if (calBuf) calBuf.push(q);
   if (rec && rec.s.kind !== 'time' && t >= rec.t0) { rec.sec.push(Math.hypot(q[0], q[1], q[2])); rec.buf.push((t - rec.t0) / 1000, ...q); rec.count++; }
@@ -167,7 +172,7 @@ async function calibrate() {
 let rec = null, lock = null;
 async function keepAwake() { try { lock = await navigator.wakeLock.request('screen'); } catch (e) { if (rec) msg('Non riesco a tenere acceso lo schermo: disattiva lo spegnimento automatico.'); } }
 async function flush() {
-  if (rec && Date.now() - (rec.s.seen || 0) > 1000) { rec.s.seen = Date.now(); saveSession(rec.s).catch(() => {}); }   // ultimo istante certo, se l'app viene chiusa
+  if (rec && Date.now() - (rec.s.seen || 0) > 1000) { rec.s.seen = Date.now(); if (rec.s.kind === 'wit') rec.s.diag = { ...diag }; saveSession(rec.s).catch(() => {}); }   // ultimo istante certo, se l'app viene chiusa
   if (!rec || !(rec.buf.length || rec.aux.length)) return;
   const r = rec, data = new Float32Array(r.buf), aux = new Float32Array(r.aux); r.buf = []; r.aux = [];
   try { await saveChunk(r.s.id, r.n++, data, aux); } catch (e) { msg('Errore di salvataggio: spazio esaurito? (' + (e && e.message) + ')'); }
@@ -278,7 +283,7 @@ async function findOpen() {
 }
 async function resumeSession(s) {
   if (rec) return; startGuard(); $('openbox').hidden = true; show('live');
-  $('player').value = s.player === 'Senza nome' ? '' : s.player; $('mass').value = s.mass || ''; $('fcmax').value = s.fcest ? '' : s.fcmax || '';
+  $('player').value = s.player === 'Senza nome' ? '' : s.player; $('mass').value = s.mass || ''; $('born').value = (getP(s.player) || {}).born || '';
   const c = await tx('chunks', 'readonly', o => o.getAll(range(s.id)));
   rec = { s, buf: [], aux: [], undo: [], n: c.length ? c[c.length - 1].n + 1 : 0, count: c.reduce((a, x) => a + x.data.length / COLS, 0), quiet: 0, busy: 0, sec: [], t0: s.id, marks: s.marks || [], timer: setInterval(flush, 3000) };
   keepAwake(); refresh(); msg(s.kind === 'time' ? 'Partita ripresa: i minuti hanno continuato a contare.' : 'Partita ripresa: i minuti hanno continuato a contare. Ora ricollega il sensore.');
@@ -293,7 +298,8 @@ const savePlayers = () => { players.sort((a, b) => (b.last || 0) - (a.last || 0)
 const ageMax = y => y > 1900 ? IMU.maxByAge(new Date().getFullYear() - y) : 0;
 // Il picco osservato in seduta alza la massima se la supera, e non la abbassa mai: sotto sforzo non massimale resta più basso del vero
 function maxOf(p, typed) { const m = typed || p.fcmax || 0, e = ageMax(p.born), k = p.peak || 0, x = m || e; return k > x && (x || k >= 170) ? { v: k, src: 'osservata' } : { v: x, src: m ? 'misurata' : e ? 'stimata' : '' }; }
-function hrData() { const p = getP(who()) || {}, x = maxOf(p, num($('fcmax').value)); return { fcmax: x.v, fcsrc: x.src, fcest: x.src === 'stimata', fcrest: p.rest || 0 }; }
+const homeP = () => { const p = getP(who()) || {}; return { ...p, born: num($('born').value) || p.born || 0 }; };
+function hrData() { const p = homeP(), x = maxOf(p); return { fcmax: x.v, fcsrc: x.src, fcest: x.src === 'stimata', fcrest: p.rest || 0 }; }
 function learnPeak(s, h) {
   const p = getP(s.player); if (!p || s.demo || s.imported || s.id < (p.peak0 || 0)) return; const k = IMU.peakHR(h.series), e = ageMax(p.born);
   if (!k || k > 225 || (e && k > e + 25)) return;          // fuori scala: quasi certamente un errore di lettura
@@ -310,7 +316,7 @@ async function measureRest() {
   const v = IMU.restHR(h); if (h.length < 120 || !v) return say('Troppi battiti persi: inumidisci gli elettrodi e riprova.'); if (v > 110) return say('Valore di ' + v + ' bpm, troppo alto per essere a riposo. Aspetta qualche minuto e riprova.');
   $('prest').value = v; cardZones(); say('Misurata: ' + v + ' bpm. Tocca Salva.');
 }
-function showEst() { const p = getP(who()), x = p ? maxOf(p) : { v: 0 }; $('fcmax').placeholder = x.v ? (x.src === 'stimata' ? 'stima ' : x.src === 'osservata' ? 'picco ' : '') + x.v : ''; }
+function showEst() { const x = maxOf(homeP()); $('fcnote').textContent = x.v ? 'FC massima ' + x.src + ': ' + x.v + ' bpm' : ''; }
 function cardZones() {
   const e = ageMax(num($('pborn').value)), y = maxOf({ ...curP, fcmax: 0, born: num($('pborn').value) }, num($('pfc').value)), x = y.v, r = num($('prest').value), ok = x > 0 && r > 0 && r < x, b = $('pzones'); b.replaceChildren(); $('pzbox').hidden = !ok; $('pfc').placeholder = e ? 'stima ' + e : '';
   $('peakbox').hidden = !(curP && curP.peak); if (curP && curP.peak) $('peaktxt').textContent = 'Picco osservato: ' + curP.peak + ' bpm, il ' + new Date(curP.peakAt).toLocaleDateString('it-IT') + '.';
@@ -319,10 +325,10 @@ function cardZones() {
 }
 function remember() {      // all'avvio di una registrazione aggiorna la scheda del giocatore
   const n = who(); if (!n) return; let p = getP(n); if (!p) players.push(p = { name: n });
-  Object.assign(p, { mass: num($('mass').value) || p.mass || 0, fcmax: num($('fcmax').value) || p.fcmax || 0, pos: cfg.pos, last: Date.now() }); savePlayers();
+  Object.assign(p, { mass: num($('mass').value) || p.mass || 0, born: num($('born').value) || p.born || 0, pos: cfg.pos, last: Date.now() }); savePlayers();
 }
 function pick(p) {
-  $('player').value = p.name; $('mass').value = p.mass ? String(p.mass).replace('.', ',') : ''; $('fcmax').value = p.fcmax || '';
+  $('player').value = p.name; $('mass').value = p.mass ? String(p.mass).replace('.', ',') : ''; $('born').value = p.born || '';
   if (POS[p.pos] && p.pos !== 'dorso') { cfg.pos = p.pos; $('profile').value = cfg.pos; initSettings(); saveCfg(); } drawChips(); refresh();
 }
 function drawChips() { showEst(); $('chips').replaceChildren(...players.slice(0, 8).map(p => { const b = el('button', 'chip', p.name); b.setAttribute('aria-pressed', same(p.name, who())); b.onclick = () => pick(p); return b; })); }
@@ -386,14 +392,15 @@ function refresh() {
   $('calstate').textContent = c ? 'Calibrato alle ' + new Date(c.at).toLocaleTimeString('it-IT', { timeStyle: 'short' }) + '. Ripeti se il sensore si sposta.' : 'Da calibrare, a sensore indossato.';
   document.querySelectorAll('[data-pos]').forEach(b => { b.setAttribute('aria-pressed', b.dataset.pos === cfg.pos); b.disabled = !!rec || !$('calbox').hidden; });
   const ask = !!rec && !$('evbox').hidden; if (!rec) $('evbox').hidden = true; $('mark').hidden = !rec || ask; $('rec').hidden = ask;
-  $('mark').textContent = 'Segna evento' + (rec && rec.marks.length ? ' (' + rec.marks.length + ')' : ''); $('player').disabled = $('mass').disabled = $('fcmax').disabled = !!rec;
+  $('mark').textContent = 'Segna evento' + (rec && rec.marks.length ? ' (' + rec.marks.length + ')' : ''); $('player').disabled = $('mass').disabled = $('born').disabled = !!rec;
   $('connect').disabled = !!rec && (linked || wantLink); $('solo').hidden = linked || !!rec; $('hrc').hidden = !!rec || (linked && kind === 'movesense'); $('hrc').textContent = wantHr ? 'Scollega fascia cardio' : 'Collega fascia cardio';
 }
-let lastCount = 0, lastTick = Date.now();
+let lastRx0 = 0, lastCount = 0, lastTick = Date.now();
 setInterval(() => {
   const now = Date.now(), hz = (rx - lastCount) / (now - lastTick) * 1000; lastCount = rx; lastTick = now;
   const live = latest && now - lastRx < 1500;
-  $('hz').textContent = live ? Math.round(hz) + ' Hz' : '–'; $('hz').classList.toggle('warn', !!live && hz < moRate * .9);
+  const real = Math.round(freshN / Math.max(1, rx - lastRx0) * hz); freshN = 0; lastRx0 = rx; const rep = live && real < hz * .7;
+  $('hz').textContent = live ? Math.round(hz) + ' Hz' + (rep ? ', solo ' + real + ' reali' : '') : '–'; $('hz').classList.toggle('warn', !!live && (hz < moRate * .9 || rep));
   $('acc').textContent = live ? Math.hypot(latest[0], latest[1], latest[2]).toFixed(2).replace('.', ',') + ' g' : '–';
   $('az').textContent = live ? latest[2].toFixed(2).replace('.', ',') + ' g' : '–';
   if (live) { put('vacc', latest.slice(0, 3), 2, ' g'); put('vgyr', latest.slice(3, 6), 0, ' °/s'); if (kind === 'wit') put('vang', latest.slice(6, 9), 1, '°'); else ['vang', 'vmag', 'vq', 'vtemp'].forEach(i => $(i).textContent = '–'); }
@@ -429,26 +436,26 @@ async function showReport(id) {
   if (s.end) { const hh = IMU.heart(aux, r.time, 0, r.duration); if (hh) learnPeak(s, hh); s.sum = { min: r.time.eff / 60, acc: r.events.filter(e => e.type === 'acc').length, dec: r.events.filter(e => e.type === 'dec').length, load: r.load.perMin, hr: hh && hh.all ? hh.all.mean : 0 }; saveSession(s).catch(() => {}); }
   const of = t => r.events.filter(e => e.type === t), cod = of('cod'), max = (a, k) => a.length ? Math.max(...a.map(e => e[k])) : 0;
   $('rname').textContent = s.player;
-  $('rmeta').textContent = new Date(s.id).toLocaleDateString('it-IT', { dateStyle: 'long' }) + ', durata ' + clock(r.duration) + ', ' + (s.kind === 'time' ? 'senza sensore di movimento' : (s.kind === 'movesense' ? 'Movesense, ' : '') + POS[posOf(s)].name + (s.cal ? ', calibrato' : ', non calibrato'));
+  $('rmeta').textContent = new Date(s.id).toLocaleDateString('it-IT', { dateStyle: 'long' }) + ', durata ' + clock(r.duration) + ' min' + ', ' + (s.kind === 'time' ? 'senza sensore di movimento' : (s.kind === 'movesense' ? 'Movesense, ' : '') + POS[posOf(s)].name + (s.cal ? ', calibrato' : ', non calibrato'));
   $('flip').hidden = !!s.cal || s.kind === 'time'; $('report').classList.toggle('nomotion', s.kind === 'time'); showHeart(s, r, aux); showMarks(s, r);
   $('rdemo').hidden = !s.demo;
   const lost = 100 - r.received * 100, q = $('rquality');
-  q.textContent = 'Dati ricevuti ' + n1(r.received * 100) + '% a ' + Math.round(r.realRate) + ' Hz, ' + r.playGaps.length + ' interruzioni in campo.' + (lost > 5 ? ' Troppi dati persi: i conteggi sono sottostimati.' : '');
-  q.classList.toggle('warn', lost > 5);
+  q.textContent = 'Dati ricevuti ' + n1(r.received * 100) + '% a ' + Math.round(r.realRate) + ' Hz, ' + r.playGaps.length + ' interruzioni in campo.' + (lost > 5 ? ' Troppi dati persi: i conteggi sono sottostimati.' : '') + (s.kind !== 'time' && r.fresh < .7 ? ' Il sensore ripete i valori: solo ' + Math.round(r.fresh * r.realRate) + ' misure nuove al secondo. Conteggi, impatti e carico non sono affidabili.' : '') + (r.glitches ? ' Corretti ' + r.glitches + ' falsi picchi dovuti al cambio di scala del sensore.' : '');
+  q.classList.toggle('warn', lost > 5 || r.fresh < .7);
   const A = of('acc'), D = of('dec');
-  $('nacc').textContent = A.length; $('pacc').textContent = A.length ? 'picco ' + n1(max(A, 'peak')) : '';
-  $('ndec').textContent = D.length; $('pdec').textContent = D.length ? 'picco ' + n1(max(D, 'peak')) : '';
+  $('nacc').textContent = A.length; $('pacc').textContent = A.length ? 'picco ' + n1(max(A, 'peak')) + ' m/s²' : '';
+  $('ndec').textContent = D.length; $('pdec').textContent = D.length ? 'picco ' + n1(max(D, 'peak')) + ' m/s²' : '';
   const Lt = of('lat'), left = Lt.filter(e => e.dir > 0).length;
   $('nlat').textContent = Lt.length; $('plat').textContent = left + ' sx, ' + (Lt.length - left) + ' dx';
   const lin = r.events.filter(e => e.type !== 'cod'), rows = (id, data) => { const b = $(id); b.replaceChildren(); data.forEach(([h, ...c]) => { const tr = el('tr'); tr.append(el('th', '', h), ...c.map(x => el('td', '', x))); b.append(tr); }); };
   rows('introws', [['Fino a 3 m/s²', 0, 3], ['3–4 m/s²', 3, 4], ['Oltre 4 m/s²', 4, 1e9]].map(([l, a, b]) => [l, ...[A, D, Lt].map(g => g.filter(e => e.peak >= a && e.peak < b).length)]));
   rows('dirrows', r.sectors.map(x => [x.name, x.n, x.n ? n1(x.mean) : '–', x.n ? n1(x.max) : '–', n1(x.dv)]));
   const ld = r.load, im = (a, b) => r.impacts.filter(e => e.peak >= a && e.peak < b).length, pc = x => Math.round(x * 100) + '%';
-  rows('loadrows', [['Carico totale', n1(ld.total)], ['Carico al minuto in campo', n1(ld.perMin)], ['Carico al minuto in movimento', n1(ld.perMove)], ['Minuto più intenso', n1(ld.peakMin)], ['Quota verticale', pc(ld.share[2])], ['Quota avanti-indietro', pc(ld.share[0])], ['Quota laterale', pc(ld.share[1])],
-    ['Impatti fino a 5 g', im(0, 5)], ['Impatti 5–8 g', im(5, 8)], ['Impatti oltre 8 g', im(8, 1e9)], ['Spinta orizzontale di picco', s.mass > 0 ? Math.round(max(lin, 'force')) + ' N (' + s.mass + ' kg)' : 'manca il peso']]);
+  rows('loadrows', [['Carico totale', n1(ld.total) + ' u.a.'], ['Carico al minuto in campo', n1(ld.perMin) + ' u.a./min'], ['Carico al minuto in movimento', n1(ld.perMove) + ' u.a./min'], ['Minuto più intenso', n1(ld.peakMin) + ' u.a./min'], ['Quota verticale', pc(ld.share[2])], ['Quota avanti-indietro', pc(ld.share[0])], ['Quota laterale', pc(ld.share[1])],
+    ['Impatti fino a 5 g', im(0, 5) + ' volte'], ['Impatti 5–8 g', im(5, 8) + ' volte'], ['Impatti oltre 8 g', im(8, 1e9) + ' volte'], ['Spinta orizzontale di picco', s.mass > 0 ? Math.round(max(lin, 'force')) + ' N (' + s.mass + ' kg)' : 'manca il peso']]);
   const tm = r.time, N = r.turns.length, avg = N ? tm.eff / N : 0;
-  $('rmin').textContent = clock(tm.eff);
-  rows('minrows', [['In movimento', clock(r.move) + (tm.eff > 1 ? ' (' + Math.round(r.move / tm.eff * 100) + '%)' : '')], ...tm.periods.map((p, i) => ['In campo ' + (i + 1) + '° tempo', clock(p.eff)]), ['Quota di gioco', tm.match > 1 ? Math.round(tm.eff / tm.match * 100) + '%' : '–'], ['Turni', N], ['Turno medio', clock(avg)], ['Turno più lungo', clock(max(r.turns, 'eff'))]]);
+  $('rmin').replaceChildren(clock(tm.eff), el('small', '', ' min'));
+  rows('minrows', [['In movimento', clock(r.move) + ' min' + (tm.eff > 1 ? ' (' + Math.round(r.move / tm.eff * 100) + '%)' : '')], ...tm.periods.map((p, i) => ['In campo ' + (i + 1) + '° tempo', clock(p.eff) + ' min']), ['Quota di gioco', tm.match > 1 ? Math.round(tm.eff / tm.match * 100) + '%' : '–'], ['Turni', N], ['Turno medio', clock(avg) + ' min'], ['Turno più lungo', clock(max(r.turns, 'eff')) + ' min']]);
   const zp = x => clock(x) + (tm.eff > 1 ? ' (' + Math.round(x / tm.eff * 100) + '%)' : '');
   rows('zonerows', [['Quasi fermo', '< ' + n1(cfg.prof[posOf(s)]?.rest || IMU.DEFAULTS.rest), zp(r.rest)], ['Lieve, cammino lento', '< 91', zp(r.zones[0])], ['Moderato', '91–414', zp(r.zones[1])], ['Intenso', '≥ 414', zp(r.zones[2])]]);
   const groups = Object.keys(WHY).filter(k => k !== 'prepartita').map(k => [k, tm.stops.filter(x => x[2] === k)]).filter(x => x[1].length);
@@ -464,21 +471,21 @@ async function showReport(id) {
   drawTimeline(r, s);
   const ev = $('events'); ev.replaceChildren();
   r.events.slice(0, 300).forEach(e => {
-    const li = el('li', e.type); li.append(el('time', '', clock(e.t)), el('span', '', e.type === 'cod' ? 'Cambio a ' + (e.side === 'sx' ? 'sinistra' : 'destra') : (e.type === 'acc' ? 'Accelerazione' : e.type === 'dec' ? 'Frenata' : 'Laterale') + ', ' + r.sectors[e.sector].name.toLowerCase()), el('b', '', e.type === 'cod' ? Math.round(e.angle) + '°' : n1(e.peak))); ev.append(li);
+    const li = el('li', e.type); li.append(el('time', '', clock(e.t)), el('span', '', e.type === 'cod' ? 'Cambio a ' + (e.side === 'sx' ? 'sinistra' : 'destra') : (e.type === 'acc' ? 'Accelerazione' : e.type === 'dec' ? 'Frenata' : 'Laterale') + ', ' + r.sectors[e.sector].name.toLowerCase()), el('b', '', e.type === 'cod' ? Math.round(e.angle) + '°' : n1(e.peak) + ' m/s²')); ev.append(li);
   });
   $('evcount').textContent = 'Elenco eventi (' + r.events.length + (r.events.length > 300 ? ', mostrati i primi 300' : '') + ')';
 }
 function showHeart(s, r, aux) {
   const h = IMU.heart(aux, r.time, s.fcmax, r.duration, s.fcrest); $('hrbox').hidden = !h; if (!h) return;
   const body = (id, data) => { const b = $(id); b.replaceChildren(); data.forEach(([a, ...c]) => { const tr = el('tr'); tr.append(el('th', '', a), ...c.map(x => el('td', '', x))); b.append(tr); }); }, v = x => x == null ? '–' : Math.round(x), pc = x => s.fcmax ? ' (' + Math.round(x / s.fcmax * 100) + '%)' : '';
-  body('hrrows', [['Media in campo', h.all ? v(h.all.mean) + pc(h.all.mean) : '–'], ['Picco in campo', h.all ? v(h.all.peak) + pc(h.all.peak) : '–'], ['Tempo in campo coperto', Math.round(h.covered * 100) + '%'], ...(s.fcmax ? [['Carico cardiaco (Edwards)', n1(h.trimp)], ['FC massima usata', s.fcmax + (s.fcsrc ? ', ' + s.fcsrc : '')], ...(h.reserve ? [['FC a riposo', s.fcrest]] : [])] : [])]);
+  body('hrrows', [['Media in campo', h.all ? v(h.all.mean) + ' bpm' + pc(h.all.mean) : '–'], ['Picco in campo', h.all ? v(h.all.peak) + ' bpm' + pc(h.all.peak) : '–'], ['Tempo in campo coperto', Math.round(h.covered * 100) + '%'], ...(s.fcmax ? [['Carico cardiaco (Edwards)', n1(h.trimp) + ' u.a.'], ['FC massima usata', s.fcmax + ' bpm' + (s.fcsrc ? ', ' + s.fcsrc : '')], ...(h.reserve ? [['FC a riposo', s.fcrest + ' bpm']] : [])] : [])]);
   $('zhead').textContent = h.reserve ? 'Zona, % riserva (Karvonen)' : 'Zona, % FC max';
   body('hrturns', h.turns.map((x, i) => [(i + 1) + '°', v(x.mean), v(x.peak), v(x.rec30), v(x.rec60)]));
   $('zonebox').hidden = !s.fcmax; if (s.fcmax) body('hrzones', ['Sotto 50%', '50–60%', '60–70%', '70–80%', '80–90%', '90% e oltre'].map((n, i) => [n, clock(h.zones[i])]).reverse());
   const { g, w, col } = canvas('hrchart', 150), T = Math.max(r.duration, 1), X = t => 34 + (w - 40) * t / T, lo = Math.floor(Math.min(...h.series.map(x => x[1])) / 10) * 10, hi = Math.ceil(Math.max(...h.series.map(x => x[1])) / 10) * 10 || 1, Y = b => 120 - 110 * (b - lo) / Math.max(10, hi - lo);
   g.fillStyle = col('--line'); let p = 0; [...r.time.play, [T, T]].forEach(([a, b]) => { g.fillRect(X(p), 10, X(a) - X(p), 110); p = b; });
   g.strokeStyle = col('--dec'); g.lineWidth = 2; g.beginPath(); h.series.forEach((x, i) => { const go = i && x[0] - h.series[i - 1][0] < 5 ? 'lineTo' : 'moveTo'; g[go](X(x[0]), Y(x[1])); }); g.stroke();
-  g.fillStyle = col('--muted'); g.fillText(hi, 6, 16); g.fillText(lo, 6, 122); g.fillText('00:00', 34, 142); g.textAlign = 'right'; g.fillText(clock(T), w - 6, 142);
+  g.fillStyle = col('--muted'); g.fillText(hi, 6, 16); g.fillText(lo, 6, 122); g.fillText('bpm', 6, 142); g.fillText('00:00', 34, 142); g.textAlign = 'right'; g.fillText(clock(T), w - 6, 142);
 }
 function canvas(id, h) {
   const c = $(id), w = c.clientWidth, k = devicePixelRatio || 1; c.width = w * k; c.height = h * k;
@@ -496,7 +503,7 @@ function drawRose(r) {
 function drawLoad(r) {
   const { g, w, col } = canvas('loadchart', 130), B = r.load.bins, top = Math.max(1e-6, ...B), bw = (w - 12) / B.length;
   g.fillStyle = col('--cod'); B.forEach((x, i) => { const y = 95 * x / top; g.fillRect(6 + i * bw, 105 - y, Math.max(1, Math.min(bw - 2, 40)), y); });
-  g.fillStyle = col('--line'); g.fillRect(6, 105, w - 12, 1); g.fillStyle = col('--muted'); g.fillText('1° min', 6, 122); g.textAlign = 'right'; g.fillText(B.length + '° min', w - 6, 122);
+  g.fillStyle = col('--line'); g.fillRect(6, 105, w - 12, 1); g.fillStyle = col('--muted'); g.fillText('1° min', 6, 122); g.textAlign = 'right'; g.fillText(B.length + '° min', w - 6, 122); g.fillText('massimo ' + n1(Math.max(0, ...B)) + ' u.a./min', w - 6, 9);
 }
 function drawTimeline(r, s) {
   const { g, w, col } = canvas('chart', 170);
@@ -511,11 +518,11 @@ function drawTimeline(r, s) {
   });
   g.fillStyle = col('--muted'); r.still.forEach(x => r.time.play.forEach(([a, b]) => { const p = Math.max(a, x.t), q = Math.min(b, x.t + x.dur); if (q > p) g.fillRect(X(p), 142, Math.max(1, X(q) - X(p)), 4); }));
   g.fillStyle = col('--ink'); (s.marks || []).map(evOf).forEach(m => g.fillRect(X(m.t), 0, 1, 146));
-  g.fillStyle = col('--muted'); g.fillText('00:00', 6, 163); g.textAlign = 'right'; g.fillText(clock(T), w - 6, 163);
+  g.fillStyle = col('--muted'); g.fillText('00:00', 6, 163); g.textAlign = 'right'; g.fillText(clock(T) + ' min', w - 6, 163); g.fillText('altezza massima ' + n1(top) + ' m/s²', w - 6, 11);
 }
 async function exportCSV() {
   const name = 'futsal-imu_' + cur.s.player.replace(/[^\p{L}\d]+/gu, '-') + '_' + cur.s.id, a = el('a');
-  const head = '# giocatore=' + cur.s.player + ' Hz=' + cur.s.rate + ' posizione=' + POS[posOf(cur.s)].name + ' sensore=' + (cur.s.kind || 'wit') + ' avanti=' + (cur.s.cal ? cur.s.cal.fwd.map(x => x.toFixed(4)).join(' ') : cur.s.mount) + ' peso_kg=' + (cur.s.mass || '') + ' FCmax=' + (cur.s.fcmax || '') + (cur.s.fcsrc ? '(' + cur.s.fcsrc + ')' : '') + ' FCriposo=' + (cur.s.fcrest || '') + ' segni_s=' + (cur.s.marks || []).map(m => evOf(m).t.toFixed(2)).join(' ') + ' eventi=' + (cur.s.marks || []).map(evOf).map(m => (m.k || 'segno') + ':' + m.t.toFixed(2)).join(' ') + ' turni_s=' + (cur.s.shifts || []).map(([a, b]) => a.toFixed(1) + '-' + (b == null ? '' : b.toFixed(1))).join(' ') + ' interruzioni_s=' + (cur.s.stops || []).map(([a, b, r]) => r + ':' + a.toFixed(1) + '-' + (b == null ? '' : b.toFixed(1))).join(' ') + '\n';
+  const head = '# giocatore=' + cur.s.player + ' Hz=' + cur.s.rate + ' posizione=' + POS[posOf(cur.s)].name + ' sensore=' + (cur.s.kind || 'wit') + ' avanti=' + (cur.s.cal ? cur.s.cal.fwd.map(x => x.toFixed(4)).join(' ') : cur.s.mount) + ' peso_kg=' + (cur.s.mass || '') + ' FCmax=' + (cur.s.fcmax || '') + (cur.s.fcsrc ? '(' + cur.s.fcsrc + ')' : '') + ' FCriposo=' + (cur.s.fcrest || '') + (cur.s.diag ? ' batteria_grezza=' + (cur.s.diag.batt ?? 'nd') + ' banda=' + (cur.s.diag.band ?? 'nd') : '') + ' segni_s=' + (cur.s.marks || []).map(m => evOf(m).t.toFixed(2)).join(' ') + ' eventi=' + (cur.s.marks || []).map(evOf).map(m => (m.k || 'segno') + ':' + m.t.toFixed(2)).join(' ') + ' turni_s=' + (cur.s.shifts || []).map(([a, b]) => a.toFixed(1) + '-' + (b == null ? '' : b.toFixed(1))).join(' ') + ' interruzioni_s=' + (cur.s.stops || []).map(([a, b, r]) => r + ':' + a.toFixed(1) + '-' + (b == null ? '' : b.toFixed(1))).join(' ') + '\n';
   a.href = URL.createObjectURL(new Blob([head, ...IMU.toCSV(cur.d, cur.aux)], { type: 'text/csv' })); a.download = name + '.csv'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 60000);
 }
 async function remove() {
@@ -528,7 +535,7 @@ function initSettings() {
     i.onchange = () => { const v = parseFloat(i.value); if (!(v > 0)) { i.value = box()[k]; return; } box()[k] = v; saveCfg(); };
   });
 }
-$('player').oninput = () => { drawChips(); refresh(); };
+$('born').oninput = showEst; $('player').oninput = () => { drawChips(); refresh(); };
 $('padd').onclick = () => openPlayer({ name: '' }); $('psave').onclick = savePlayer; $('pback').onclick = () => { restRun = 0; renderPlayers(); }; $('puse').onclick = () => { if (rec) return; pick(curP); show('live'); };
 $('pdel').onclick = () => { const b = $('pdel'); if (!sure(b, 'Tocca ancora per togliere', () => { b.textContent = 'Togli dall’elenco'; })) return; b.textContent = 'Togli dall’elenco'; players = players.filter(p => p !== curP); savePlayers(); renderPlayers(); };
 $('ver').textContent = VERSION; $('restgo').onclick = measureRest; $('peakclr').onclick = () => { curP.peak = 0; curP.peak0 = Date.now(); if (players.includes(curP)) savePlayers(); cardZones(); };

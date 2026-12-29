@@ -57,6 +57,19 @@
     return out;
   }
 
+  // WitMotion cambia da solo il fondo scala da 2 a 16 g: per un attimo lo stesso campione esce moltiplicato x2, x4, x8.
+  // Si riconosce perché il vettore resta identico in direzione e cresce di un fattore esatto; il valore vero è l'ultimo diviso 8.
+  function clean(d) {
+    const n = d.length / COLS, g = []; let fresh = 0, out = d, bad = 0;
+    for (let i = 0; i < n; i++) { const q = i * COLS, p = q - COLS; let sa = i > 0, sg = i > 0; for (let j = 1; i && j < 4; j++) { if (d[q + j] !== d[p + j]) sa = false; if (d[q + j + 3] !== d[p + j + 3]) sg = false; } if (!sa || !sg) fresh++; if (sa) g[g.length - 1][1] = i + 1; else g.push([i, i + 1]); }
+    const vec = k => { const q = g[k][0] * COLS; return [d[q + 1], d[q + 2], d[q + 3]]; };
+    const step = k => { if (k >= g.length || k < 1) return false; const a = vec(k - 1), b = vec(k), A = Math.hypot(...a), B = Math.hypot(...b), r = B / A; return B > 2.5 && A > 0.5 && (Math.abs(r / 2 - 1) < 0.03 || Math.abs(r / 4 - 1) < 0.03 || Math.abs(r / 8 - 1) < 0.03) && dot(a, b) / (A * B) > 0.9995; };
+    for (let k = 1; k < g.length; k++) if (step(k)) {
+      const a = k - 1; while (step(k + 1)) k++; const v = vec(k); if (Math.hypot(...v) < 7) continue; if (out === d) out = Float32Array.from(d); bad++;
+      for (let i = g[a][0]; i < g[k][1]; i++) for (let j = 0; j < 3; j++) out[i * COLS + 1 + j] = v[j] / 8;
+    }
+    return { d: out, fresh: n ? fresh / n : 0, bad };
+  }
   const SECTORS = ['Avanti', 'Avanti-sinistra', 'Sinistra', 'Indietro-sinistra', 'Indietro', 'Indietro-destra', 'Destra', 'Avanti-destra'];
   // Interruzioni: [inizio, fine, motivo]. Si segnano solo quando i giocatori riposano: esclusi sia i minuti sia il carico.
   // Rimesse e rinvii non si segnano: lì si corre, quindi contano. "In campo" (dur) comprende anche le pause brevi.
@@ -78,7 +91,8 @@
       const T = o.total || 0, only = o.stops && o.stops.length === 1 && o.stops[0][2] === 'prepartita' && o.stops[0][1] == null, time = timing(o.shifts, only ? [] : o.stops, T);
       return Object.assign(empty(), { time, duration: T, play: time.eff, turns: time.turns.map(x => ({ ...x, acc: 0, dec: 0, lat: 0, cod: 0, rest: 0, move: 0, perMin: 0 })) });
     }
-    function empty() { return { time: timing([], [], 0), rest: 0, move: 0, zones: [0, 0, 0], still: [], events, impacts: [], load: { total: 0, perMin: 0, perMove: 0, peakMin: 0, bins: [], share: [0, 0, 0] }, sectors: [], duration: 0, play: 0, turns: [], playGaps: [], samples: n, received: 0, gaps: [], realRate: 0 }; }
+    function empty() { return { fresh: 1, glitches: 0, time: timing([], [], 0), rest: 0, move: 0, zones: [0, 0, 0], still: [], events, impacts: [], load: { total: 0, perMin: 0, perMove: 0, peakMin: 0, bins: [], share: [0, 0, 0] }, sectors: [], duration: 0, play: 0, turns: [], playGaps: [], samples: n, received: 0, gaps: [], realRate: 0 }; }
+    const fix = clean(d); d = fix.d;
     const { t, segs } = dejitter(d, o.rate, o.clock === 'sensor'), axis = o.cal ? o.cal.fwd : AXES[o.mount] || AXES.z, bias = o.cal ? o.cal.bias : [0, 0, 0], gaps = [], raw = [], still = [], steps = [], sec = [], sq = [0, 0, 0];
     const last = d[(n - 1) * COLS], end = Math.max(last, o.total || 0);
     // Turni in campo [inizio, fine]; senza turni vale tutta la seduta. La panchina è registrata ma esclusa dai conteggi.
@@ -168,7 +182,7 @@
     const zone = [0, 0, 0]; steps.forEach(([x, w, v]) => { if (inPlay(x) && !still.some(g => x >= g.t && x <= g.t + g.dur)) zone[v < o.mad3 ? 0 : v < o.mad6 ? 1 : 2] += w; });
     const zs = zone[0] + zone[1] + zone[2], zones = zone.map(z => zs ? z / zs * move : 0);
     load.perMove = move > 1 ? total / move * 60 : 0;
-    return { time, rest, move, zones, still, events, impacts, load, sectors, duration, play, turns, samples: n, gaps, playGaps, received: play ? Math.min(1, got / (play * o.rate)) : 0, realRate: n / Math.max(active, 0.01) };
+    return { fresh: fix.fresh, glitches: fix.bad, time, rest, move, zones, still, events, impacts, load, sectors, duration, play, turns, samples: n, gaps, playGaps, received: play ? Math.min(1, got / (play * o.rate)) : 0, realRate: n / Math.max(active, 0.01) };
   }
 
   // Calibrazione in due pose ferme. up, bent: campioni [ax ay az gx gy gz ...].
