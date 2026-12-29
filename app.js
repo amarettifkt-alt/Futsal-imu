@@ -1,5 +1,5 @@
 'use strict';
-const VERSION = 20;   // uguale al numero in sw.js
+const VERSION = 21;   // uguale al numero in sw.js
 const $ = id => document.getElementById(id), { COLS } = IMU;
 const SVC = '0000ffe5-0000-1000-8000-00805f9a34fb', NOTIFY = '0000ffe4-0000-1000-8000-00805f9a34fb', WRITE = '0000ffe9-0000-1000-8000-00805f9a34fb';
 const RATE_CODE = { 50: 0x08, 100: 0x09 };
@@ -190,7 +190,7 @@ async function toggleRec(solo) {
     if (lock) lock.release().catch(() => {}); clearInterval(r.timer); stopGuard(); refresh();
     return showReport(r.s.id);
   }
-  const s = { id: Date.now(), player: $('player').value.trim() || 'Senza nome', mass: parseFloat($('mass').value.replace(',', '.')) || 0, fcmax: parseFloat($('fcmax').value) || 0, kind: solo ? 'time' : kind, clock: !solo && kind === 'movesense' ? 'sensor' : '', rate: moRate, pos: cfg.pos, mount: POS[cfg.pos].mount, cal: solo ? null : activeCal(), marks: [], shifts: [[0, null]], stops: [[0, null, 'prepartita']] };
+  const s = { id: Date.now(), player: $('player').value.trim() || 'Senza nome', mass: parseFloat($('mass').value.replace(',', '.')) || 0, ...hrData(), kind: solo ? 'time' : kind, clock: !solo && kind === 'movesense' ? 'sensor' : '', rate: moRate, pos: cfg.pos, mount: POS[cfg.pos].mount, cal: solo ? null : activeCal(), marks: [], shifts: [[0, null]], stops: [[0, null, 'prepartita']] };
   try { await saveSession(s); } catch (e) { return msg('Non posso salvare sul telefono: ' + e.message); }
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
   remember();
@@ -278,7 +278,7 @@ async function findOpen() {
 }
 async function resumeSession(s) {
   if (rec) return; startGuard(); $('openbox').hidden = true; show('live');
-  $('player').value = s.player === 'Senza nome' ? '' : s.player; $('mass').value = s.mass || ''; $('fcmax').value = s.fcmax || '';
+  $('player').value = s.player === 'Senza nome' ? '' : s.player; $('mass').value = s.mass || ''; $('fcmax').value = s.fcest ? '' : s.fcmax || '';
   const c = await tx('chunks', 'readonly', o => o.getAll(range(s.id)));
   rec = { s, buf: [], aux: [], undo: [], n: c.length ? c[c.length - 1].n + 1 : 0, count: c.reduce((a, x) => a + x.data.length / COLS, 0), quiet: 0, busy: 0, sec: [], t0: s.id, marks: s.marks || [], timer: setInterval(flush, 3000) };
   keepAwake(); refresh(); msg(s.kind === 'time' ? 'Partita ripresa: i minuti hanno continuato a contare.' : 'Partita ripresa: i minuti hanno continuato a contare. Ora ricollega il sensore.');
@@ -289,6 +289,34 @@ addEventListener('beforeunload', e => { if (rec) e.preventDefault(); });
 let players = []; try { players = JSON.parse(localStorage.getItem('players')) || []; } catch (e) {}
 const num = v => parseFloat(String(v).replace(',', '.')) || 0, getP = n => players.find(p => same(p.name, n));
 const savePlayers = () => { players.sort((a, b) => (b.last || 0) - (a.last || 0)); try { localStorage.setItem('players', JSON.stringify(players)); } catch (e) { msg('Non riesco a salvare i giocatori su questo dispositivo.'); } drawChips(); };
+// FC massima: vale quella misurata; se manca, la stima dall'anno di nascita, segnalata come tale
+const ageMax = y => y > 1900 ? IMU.maxByAge(new Date().getFullYear() - y) : 0;
+// Il picco osservato in seduta alza la massima se la supera, e non la abbassa mai: sotto sforzo non massimale resta più basso del vero
+function maxOf(p, typed) { const m = typed || p.fcmax || 0, e = ageMax(p.born), k = p.peak || 0, x = m || e; return k > x && (x || k >= 170) ? { v: k, src: 'osservata' } : { v: x, src: m ? 'misurata' : e ? 'stimata' : '' }; }
+function hrData() { const p = getP(who()) || {}, x = maxOf(p, num($('fcmax').value)); return { fcmax: x.v, fcsrc: x.src, fcest: x.src === 'stimata', fcrest: p.rest || 0 }; }
+function learnPeak(s, h) {
+  const p = getP(s.player); if (!p || s.demo || s.imported || s.id < (p.peak0 || 0)) return; const k = IMU.peakHR(h.series), e = ageMax(p.born);
+  if (!k || k > 225 || (e && k > e + 25)) return;          // fuori scala: quasi certamente un errore di lettura
+  if (k > (p.peak || 0)) { p.peak = k; p.peakAt = s.id; savePlayers(); }
+  if (k > (s.fcmax || 0) && (s.fcmax || k >= 170)) { s.fcmax = k; s.fcsrc = 'osservata'; s.fcest = false; }
+}
+let restRun = 0;
+async function measureRest() {
+  const b = $('restgo'), say = t => { $('restmsg').textContent = t; }; if (restRun) { restRun = 0; return; } if (rec) return say('Prima termina la registrazione.');
+  if (!hrOn) await connectHR(); if (!hrOn) return say('Serve una fascia cardio collegata, oppure Movesense.');
+  const run = restRun = Date.now(), h = []; let last = 0; b.textContent = 'Annulla misura';
+  for (let i = 180; i > 0 && restRun === run; i--) { say('Sdraiato o seduto, fermo e in silenzio: ' + clock(i) + (bpm ? ', ora ' + bpm + ' bpm' : '')); await wait(1000); if (lastHr !== last && bpm >= 30) { last = lastHr; h.push([(lastHr - run) / 1000, bpm]); } }
+  b.textContent = 'Misura a riposo, 3 minuti'; if (restRun !== run) return say('Misura annullata.'); restRun = 0;
+  const v = IMU.restHR(h); if (h.length < 120 || !v) return say('Troppi battiti persi: inumidisci gli elettrodi e riprova.'); if (v > 110) return say('Valore di ' + v + ' bpm, troppo alto per essere a riposo. Aspetta qualche minuto e riprova.');
+  $('prest').value = v; cardZones(); say('Misurata: ' + v + ' bpm. Tocca Salva.');
+}
+function showEst() { const p = getP(who()), x = p ? maxOf(p) : { v: 0 }; $('fcmax').placeholder = x.v ? (x.src === 'stimata' ? 'stima ' : x.src === 'osservata' ? 'picco ' : '') + x.v : ''; }
+function cardZones() {
+  const e = ageMax(num($('pborn').value)), y = maxOf({ ...curP, fcmax: 0, born: num($('pborn').value) }, num($('pfc').value)), x = y.v, r = num($('prest').value), ok = x > 0 && r > 0 && r < x, b = $('pzones'); b.replaceChildren(); $('pzbox').hidden = !ok; $('pfc').placeholder = e ? 'stima ' + e : '';
+  $('peakbox').hidden = !(curP && curP.peak); if (curP && curP.peak) $('peaktxt').textContent = 'Picco osservato: ' + curP.peak + ' bpm, il ' + new Date(curP.peakAt).toLocaleDateString('it-IT') + '.';
+  if (!ok) return; $('pzinfo').textContent = 'FC massima ' + x + (y.src === 'stimata' ? ' stimata dall’età, può sbagliare di 10 battiti o più' : ', ' + y.src) + ', a riposo ' + r + '.';
+  [.9, .8, .7, .6, .5].forEach(q => { const tr = el('tr'); tr.append(el('th', '', Math.round(q * 100) + '–' + Math.round(q * 100 + 10) + '%'), el('td', '', Math.round(IMU.karvonen(x, r, q)) + '–' + Math.round(IMU.karvonen(x, r, q + .1)) + ' bpm')); b.append(tr); });
+}
 function remember() {      // all'avvio di una registrazione aggiorna la scheda del giocatore
   const n = who(); if (!n) return; let p = getP(n); if (!p) players.push(p = { name: n });
   Object.assign(p, { mass: num($('mass').value) || p.mass || 0, fcmax: num($('fcmax').value) || p.fcmax || 0, pos: cfg.pos, last: Date.now() }); savePlayers();
@@ -297,7 +325,7 @@ function pick(p) {
   $('player').value = p.name; $('mass').value = p.mass ? String(p.mass).replace('.', ',') : ''; $('fcmax').value = p.fcmax || '';
   if (POS[p.pos] && p.pos !== 'dorso') { cfg.pos = p.pos; $('profile').value = cfg.pos; initSettings(); saveCfg(); } drawChips(); refresh();
 }
-function drawChips() { $('chips').replaceChildren(...players.slice(0, 8).map(p => { const b = el('button', 'chip', p.name); b.setAttribute('aria-pressed', same(p.name, who())); b.onclick = () => pick(p); return b; })); }
+function drawChips() { showEst(); $('chips').replaceChildren(...players.slice(0, 8).map(p => { const b = el('button', 'chip', p.name); b.setAttribute('aria-pressed', same(p.name, who())); b.onclick = () => pick(p); return b; })); }
 const sessionsOf = async n => (await tx('sessions', 'readonly', o => o.getAll())).filter(s => !s.demo && same(s.player, n)).reverse();
 async function renderPlayers() {
   const all = await tx('sessions', 'readonly', o => o.getAll()), box = $('plist'); box.replaceChildren(); $('pcard').hidden = true; $('pall').hidden = false;
@@ -306,7 +334,7 @@ async function renderPlayers() {
 }
 let curP = null;
 async function openPlayer(p) {
-  curP = p; $('pall').hidden = true; $('pcard').hidden = false; $('pmsg').hidden = true; $('ptitle').textContent = p.name || 'Nuovo giocatore'; $('pname').value = p.name; $('pmass').value = p.mass || ''; $('pfc').value = p.fcmax || ''; $('pdel').hidden = $('puse').hidden = !p.name;
+  curP = p; $('pall').hidden = true; $('pcard').hidden = false; $('pmsg').hidden = true; $('ptitle').textContent = p.name || 'Nuovo giocatore'; $('pname').value = p.name; $('pmass').value = p.mass || ''; $('pfc').value = p.fcmax || ''; $('pborn').value = p.born || ''; $('prest').value = p.rest || ''; cardZones(); $('pdel').hidden = $('puse').hidden = !p.name;
   const L = p.name ? await sessionsOf(p.name) : [], tb = $('psess'); tb.replaceChildren(); $('phist').hidden = !L.length;
   L.forEach(s => { const m = s.sum || {}, r = (x, d) => m.min >= 1 && x != null ? n1(x / (d || 1)) : '–', mo = s.kind !== 'time', tr = el('tr'), b = el('button', 'link', new Date(s.id).toLocaleDateString('it-IT', { day: '2-digit', month: '2-digit', year: '2-digit' })); b.onclick = () => showReport(s.id); const th = el('th'); th.append(b);
     tr.append(th, el('td', '', mo ? posOf(s) === 'sterno' ? 'sterno' : posOf(s) === 'fascia' ? 'fascia' : 'T1/T2' : 'solo min.'), el('td', '', m.min != null ? clock(m.min * 60) : '–'), el('td', '', mo ? r(m.acc, m.min) : '–'), el('td', '', mo ? r(m.dec, m.min) : '–'), el('td', '', mo ? r(m.load) : '–'), el('td', '', m.hr ? String(Math.round(m.hr)) : '–')); tb.append(tr); });
@@ -314,9 +342,13 @@ async function openPlayer(p) {
 async function savePlayer() {
   const n = $('pname').value.trim(), old = curP.name, say = t => { $('pmsg').textContent = t; $('pmsg').hidden = false; };
   if (!n) return say('Scrivi un nome.'); const o = getP(n); if (o && o !== curP) return say('Esiste già un giocatore con questo nome.');
+  const born = num($('pborn').value), rest = num($('prest').value), mx = num($('pfc').value), Y = new Date().getFullYear();
+  if (born && !(born >= Y - 90 && born <= Y - 10)) return say('Controlla l’anno di nascita, per esempio 2004.');
+  if (rest && !(rest >= 30 && rest <= 110)) return say('Controlla la FC a riposo: di solito è tra 40 e 80.');
+  if (mx && !(mx >= 120 && mx <= 230)) return say('Controlla la FC massima.');
   if (old && old !== n) for (const s of await sessionsOf(old)) { s.player = n; await saveSession(s); }
   if (old && same($('player').value, old)) $('player').value = n;
-  Object.assign(curP, { name: n, mass: num($('pmass').value), fcmax: num($('pfc').value) }); if (!players.includes(curP)) { curP.last = Date.now(); players.push(curP); } savePlayers(); renderPlayers();
+  Object.assign(curP, { name: n, mass: num($('pmass').value), fcmax: mx, born, rest }); if (!players.includes(curP)) { curP.last = Date.now(); players.push(curP); } savePlayers(); renderPlayers();
 }
 
 /* ---------- aggiornamento ---------- */
@@ -394,7 +426,7 @@ let cur = null;
 async function showReport(id) {
   const s = await tx('sessions', 'readonly', o => o.get(id)), { d, aux } = await loadData(id);
   const r = IMU.analyze(d, { ...thr(), ...cfg.prof[posOf(s)], rate: s.rate, mount: s.mount, cal: s.cal, shifts: s.shifts, stops: s.stops, clock: s.clock, mass: s.mass, total: s.imported || s.demo || !s.end ? 0 : (s.end - s.id) / 1000 }); cur = { s, d, aux, r }; show('report');
-  if (s.end) { const hh = IMU.heart(aux, r.time, 0, r.duration); s.sum = { min: r.time.eff / 60, acc: r.events.filter(e => e.type === 'acc').length, dec: r.events.filter(e => e.type === 'dec').length, load: r.load.perMin, hr: hh && hh.all ? hh.all.mean : 0 }; saveSession(s).catch(() => {}); }
+  if (s.end) { const hh = IMU.heart(aux, r.time, 0, r.duration); if (hh) learnPeak(s, hh); s.sum = { min: r.time.eff / 60, acc: r.events.filter(e => e.type === 'acc').length, dec: r.events.filter(e => e.type === 'dec').length, load: r.load.perMin, hr: hh && hh.all ? hh.all.mean : 0 }; saveSession(s).catch(() => {}); }
   const of = t => r.events.filter(e => e.type === t), cod = of('cod'), max = (a, k) => a.length ? Math.max(...a.map(e => e[k])) : 0;
   $('rname').textContent = s.player;
   $('rmeta').textContent = new Date(s.id).toLocaleDateString('it-IT', { dateStyle: 'long' }) + ', durata ' + clock(r.duration) + ', ' + (s.kind === 'time' ? 'senza sensore di movimento' : (s.kind === 'movesense' ? 'Movesense, ' : '') + POS[posOf(s)].name + (s.cal ? ', calibrato' : ', non calibrato'));
@@ -437,9 +469,10 @@ async function showReport(id) {
   $('evcount').textContent = 'Elenco eventi (' + r.events.length + (r.events.length > 300 ? ', mostrati i primi 300' : '') + ')';
 }
 function showHeart(s, r, aux) {
-  const h = IMU.heart(aux, r.time, s.fcmax, r.duration); $('hrbox').hidden = !h; if (!h) return;
+  const h = IMU.heart(aux, r.time, s.fcmax, r.duration, s.fcrest); $('hrbox').hidden = !h; if (!h) return;
   const body = (id, data) => { const b = $(id); b.replaceChildren(); data.forEach(([a, ...c]) => { const tr = el('tr'); tr.append(el('th', '', a), ...c.map(x => el('td', '', x))); b.append(tr); }); }, v = x => x == null ? '–' : Math.round(x), pc = x => s.fcmax ? ' (' + Math.round(x / s.fcmax * 100) + '%)' : '';
-  body('hrrows', [['Media in campo', h.all ? v(h.all.mean) + pc(h.all.mean) : '–'], ['Picco in campo', h.all ? v(h.all.peak) + pc(h.all.peak) : '–'], ['Tempo in campo coperto', Math.round(h.covered * 100) + '%'], ...(s.fcmax ? [['Carico cardiaco (Edwards)', n1(h.trimp)]] : [])]);
+  body('hrrows', [['Media in campo', h.all ? v(h.all.mean) + pc(h.all.mean) : '–'], ['Picco in campo', h.all ? v(h.all.peak) + pc(h.all.peak) : '–'], ['Tempo in campo coperto', Math.round(h.covered * 100) + '%'], ...(s.fcmax ? [['Carico cardiaco (Edwards)', n1(h.trimp)], ['FC massima usata', s.fcmax + (s.fcsrc ? ', ' + s.fcsrc : '')], ...(h.reserve ? [['FC a riposo', s.fcrest]] : [])] : [])]);
+  $('zhead').textContent = h.reserve ? 'Zona, % riserva (Karvonen)' : 'Zona, % FC max';
   body('hrturns', h.turns.map((x, i) => [(i + 1) + '°', v(x.mean), v(x.peak), v(x.rec30), v(x.rec60)]));
   $('zonebox').hidden = !s.fcmax; if (s.fcmax) body('hrzones', ['Sotto 50%', '50–60%', '60–70%', '70–80%', '80–90%', '90% e oltre'].map((n, i) => [n, clock(h.zones[i])]).reverse());
   const { g, w, col } = canvas('hrchart', 150), T = Math.max(r.duration, 1), X = t => 34 + (w - 40) * t / T, lo = Math.floor(Math.min(...h.series.map(x => x[1])) / 10) * 10, hi = Math.ceil(Math.max(...h.series.map(x => x[1])) / 10) * 10 || 1, Y = b => 120 - 110 * (b - lo) / Math.max(10, hi - lo);
@@ -482,7 +515,7 @@ function drawTimeline(r, s) {
 }
 async function exportCSV() {
   const name = 'futsal-imu_' + cur.s.player.replace(/[^\p{L}\d]+/gu, '-') + '_' + cur.s.id, a = el('a');
-  const head = '# giocatore=' + cur.s.player + ' Hz=' + cur.s.rate + ' posizione=' + POS[posOf(cur.s)].name + ' sensore=' + (cur.s.kind || 'wit') + ' avanti=' + (cur.s.cal ? cur.s.cal.fwd.map(x => x.toFixed(4)).join(' ') : cur.s.mount) + ' peso_kg=' + (cur.s.mass || '') + ' FCmax=' + (cur.s.fcmax || '') + ' segni_s=' + (cur.s.marks || []).map(m => evOf(m).t.toFixed(2)).join(' ') + ' eventi=' + (cur.s.marks || []).map(evOf).map(m => (m.k || 'segno') + ':' + m.t.toFixed(2)).join(' ') + ' turni_s=' + (cur.s.shifts || []).map(([a, b]) => a.toFixed(1) + '-' + (b == null ? '' : b.toFixed(1))).join(' ') + ' interruzioni_s=' + (cur.s.stops || []).map(([a, b, r]) => r + ':' + a.toFixed(1) + '-' + (b == null ? '' : b.toFixed(1))).join(' ') + '\n';
+  const head = '# giocatore=' + cur.s.player + ' Hz=' + cur.s.rate + ' posizione=' + POS[posOf(cur.s)].name + ' sensore=' + (cur.s.kind || 'wit') + ' avanti=' + (cur.s.cal ? cur.s.cal.fwd.map(x => x.toFixed(4)).join(' ') : cur.s.mount) + ' peso_kg=' + (cur.s.mass || '') + ' FCmax=' + (cur.s.fcmax || '') + (cur.s.fcsrc ? '(' + cur.s.fcsrc + ')' : '') + ' FCriposo=' + (cur.s.fcrest || '') + ' segni_s=' + (cur.s.marks || []).map(m => evOf(m).t.toFixed(2)).join(' ') + ' eventi=' + (cur.s.marks || []).map(evOf).map(m => (m.k || 'segno') + ':' + m.t.toFixed(2)).join(' ') + ' turni_s=' + (cur.s.shifts || []).map(([a, b]) => a.toFixed(1) + '-' + (b == null ? '' : b.toFixed(1))).join(' ') + ' interruzioni_s=' + (cur.s.stops || []).map(([a, b, r]) => r + ':' + a.toFixed(1) + '-' + (b == null ? '' : b.toFixed(1))).join(' ') + '\n';
   a.href = URL.createObjectURL(new Blob([head, ...IMU.toCSV(cur.d, cur.aux)], { type: 'text/csv' })); a.download = name + '.csv'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 60000);
 }
 async function remove() {
@@ -496,9 +529,11 @@ function initSettings() {
   });
 }
 $('player').oninput = () => { drawChips(); refresh(); };
-$('padd').onclick = () => openPlayer({ name: '' }); $('psave').onclick = savePlayer; $('pback').onclick = renderPlayers; $('puse').onclick = () => { if (rec) return; pick(curP); show('live'); };
+$('padd').onclick = () => openPlayer({ name: '' }); $('psave').onclick = savePlayer; $('pback').onclick = () => { restRun = 0; renderPlayers(); }; $('puse').onclick = () => { if (rec) return; pick(curP); show('live'); };
 $('pdel').onclick = () => { const b = $('pdel'); if (!sure(b, 'Tocca ancora per togliere', () => { b.textContent = 'Togli dall’elenco'; })) return; b.textContent = 'Togli dall’elenco'; players = players.filter(p => p !== curP); savePlayers(); renderPlayers(); };
-$('ver').textContent = VERSION; $('update').onclick = $('updnow').onclick = updateApp; $('updlater').onclick = () => { $('updbox').hidden = true; };
+$('ver').textContent = VERSION; $('restgo').onclick = measureRest; $('peakclr').onclick = () => { curP.peak = 0; curP.peak0 = Date.now(); if (players.includes(curP)) savePlayers(); cardZones(); };
+['pfc', 'pborn', 'prest'].forEach(i => { $(i).oninput = cardZones; });
+$('update').onclick = $('updnow').onclick = updateApp; $('updlater').onclick = () => { $('updbox').hidden = true; };
 $('connect').onclick = connect; $('rec').onclick = () => toggleRec(); $('mark').onclick = mark; document.querySelectorAll('[data-ev]').forEach(b => b.onclick = () => choose(b.dataset.ev)); $('solo').onclick = () => toggleRec(true); $('hrc').onclick = connectHR; $('field').onclick = toggleField; $('play').onclick = resume; $('undo').onclick = undo; document.querySelectorAll('[data-why]').forEach(b => b.onclick = () => stopPlay(b.dataset.why)); $('export').onclick = exportCSV; $('delete').onclick = remove;
 $('flip').onclick = async () => { cur.s.pos = posOf(cur.s) === 'sterno' ? 'fascia' : 'sterno'; cur.s.mount = POS[cur.s.pos].mount; await saveSession(cur.s); showReport(cur.s.id); };
 $('demo').onclick = () => store('Demo', IMU.simulate(10, cfg.rate, [[70, 85], [150, 158], [330, 345], [540, 556]]).data, { demo: true, mass: 70, pos: 'fascia', mount: '-z', shifts: [[0, 200], [290, 430], [500, 600]], stops: [[0, 4, 'prepartita'], [240, 300, 'intervallo'], [360, 385, 'timeout'], [395, 430, 'pausa']] });

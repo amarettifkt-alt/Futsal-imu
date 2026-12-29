@@ -219,7 +219,24 @@
 
   // Battito: aux contiene righe [t, HR, bpm, rr1, rr2, rr3] (rr in ms, 0 = assente)
   const HR = 0x100;
-  function heart(aux, time, max, end) {
+  // FC massima stimata dall'età (Tanaka 2001): errore tipico circa 10 bpm, da sostituire con una misura
+  const maxByAge = age => age >= 10 && age <= 90 ? Math.round(208 - 0.7 * age) : 0;
+  // Picco sostenuto: il valore tenuto per almeno 5 s, così un battito letto male non conta. serie = [[t, bpm], ...]
+  function peakHR(h) {
+    let best = 0;
+    for (let i = 0, j = 0; i < h.length; i++) { j = Math.max(j, i); while (j + 1 < h.length && h[j][0] - h[i][0] < 5) j++; if (h[j][0] - h[i][0] < 5 || j - i < 4 || h[j][0] - h[i][0] > 8) continue; let m = 999; for (let k = i; k <= j; k++) m = Math.min(m, h[k][1]); best = Math.max(best, m); }
+    return best;
+  }
+  // FC a riposo: la media più bassa su 30 s consecutivi, con almeno 20 letture
+  function restHR(h) {
+    let best = 0;
+    for (let i = 0; i < h.length; i++) { let s = 0, n = 0, k = i; for (; k < h.length && h[k][0] - h[i][0] < 30; k++) { s += h[k][1]; n++; } if (k === h.length && h[k - 1][0] - h[i][0] < 28) break; if (n >= 20 && (!best || s / n < best)) best = s / n; }
+    return Math.round(best);
+  }
+  // Karvonen: FC = riposo + quota x (massima - riposo)
+  const karvonen = (max, rest, q) => rest + q * (max - rest);
+  function heart(aux, time, max, end, rest) {
+    rest = rest > 0 && rest < max ? rest : 0;
     const h = []; for (let i = 0; aux && i < aux.length; i += 6) if (aux[i + 1] === HR && aux[i + 2] >= 30 && aux[i + 2] <= 230) h.push([aux[i], aux[i + 2]]);
     if (h.length < 5) return null;
     const inPlay = t => time.play.some(([a, b]) => t >= a && t <= b), w = h.map((x, i) => Math.min(3, (i + 1 < h.length ? h[i + 1][0] : end) - x[0]));
@@ -229,10 +246,11 @@
       const next = i + 1 < time.turns.length ? time.turns[i + 1].start : end, e = at(x.end), rec = d => { const v = next - x.end >= d ? at(x.end + d) : null; return e != null && v != null ? e - v : null; };
       return { ...stat(t => t >= x.start && t <= x.end && inPlay(t)), rec30: rec(30), rec60: rec(60) };
     });
-    const zones = [0, 0, 0, 0, 0, 0];           // sotto 50%, poi 50-60 ... 90-100% della FC massima
-    if (max > 0) h.forEach((x, i) => { if (inPlay(x[0])) zones[Math.max(0, Math.min(5, Math.floor(x[1] / max * 10 + 1e-9) - 4))] += w[i]; });
+    // Sotto 50%, poi 50-60 ... 90-100%. zones: % della riserva (Karvonen) se c'è la FC a riposo, altrimenti % della massima. Edwards usa sempre la massima.
+    const zones = [0, 0, 0, 0, 0, 0], byMax = [0, 0, 0, 0, 0, 0], put = (Z, q, w) => { Z[Math.max(0, Math.min(5, Math.floor(q * 10 + 1e-9) - 4))] += w; };
+    if (max > 0) h.forEach((x, i) => { if (inPlay(x[0])) { put(byMax, x[1] / max, w[i]); put(zones, (x[1] - rest) / (max - rest), w[i]); } });
     const all = stat(inPlay), covered = all && time.eff ? Math.min(1, all.secs / time.eff) : 0;
-    return { all, turns, zones, series: h, covered, trimp: zones.reduce((s, z, i) => s + z / 60 * i, 0) };
+    return { all, turns, zones, series: h, covered, reserve: rest > 0, trimp: byMax.reduce((s, z, i) => s + z / 60 * i, 0) };
   }
   // Heart Rate Measurement standard (0x2A37): Polar H10, Movesense e quasi tutte le fasce
   function parseHR(v) {
@@ -317,5 +335,5 @@
     const d = new Float32Array(rows.length * COLS); rows.forEach((r, i) => d.set(r, i * COLS));
     return d;
   }
-  root.IMU = { COLS, DEFAULTS, analyze, timing, calibrate, heart, parseHR, movesense, HR, simulate, toCSV, parseText };
+  root.IMU = { COLS, DEFAULTS, analyze, timing, calibrate, heart, maxByAge, karvonen, peakHR, restHR, parseHR, movesense, HR, simulate, toCSV, parseText };
 })(typeof window !== 'undefined' ? window : globalThis);
