@@ -1,4 +1,5 @@
 'use strict';
+const VERSION = 18;   // uguale al numero in sw.js
 const $ = id => document.getElementById(id), { COLS } = IMU;
 const SVC = '0000ffe5-0000-1000-8000-00805f9a34fb', NOTIFY = '0000ffe4-0000-1000-8000-00805f9a34fb', WRITE = '0000ffe9-0000-1000-8000-00805f9a34fb';
 const RATE_CODE = { 50: 0x08, 100: 0x09 };
@@ -12,7 +13,9 @@ let cfg = fresh();
 try { const c = JSON.parse(localStorage.getItem('cfg2')); if (c && c.prof) { cfg = c; cfg.prof.fascia = cfg.prof.fascia || thr(); if (cfg.pos === 'dorso') cfg.pos = 'fascia'; } } catch (e) {}
 const saveCfg = () => { try { localStorage.setItem('cfg2', JSON.stringify(cfg)); } catch (e) {} };
 const posOf = s => s.pos || (s.mount === 'z' ? 'sterno' : 'dorso');
-const activeCal = () => { const c = cfg.cal[cfg.pos]; return c && Date.now() - c.at < CAL_HOURS * 3600e3 ? c : null; };
+const same = (a, b) => a.trim().toLowerCase() === b.trim().toLowerCase(), who = () => $('player').value.trim();
+// La calibrazione vale per la persona che indossa il sensore: cambiando giocatore va rifatta
+const activeCal = () => { const c = cfg.cal[cfg.pos]; return c && Date.now() - c.at < CAL_HOURS * 3600e3 && (!c.player || same(c.player, who())) ? c : null; };
 
 /* ---------- archivio sul telefono ---------- */
 const openDB = new Promise((ok, no) => {
@@ -154,7 +157,7 @@ async function calibrate() {
   try {
     const up = await step(run, 'In piedi, schiena dritta, sguardo avanti', 4, 3), bent = await step(run, 'Piegati in avanti di circa 45°, schiena dritta', 5, 3);
     const c = IMU.calibrate(up, bent), front = c.fwd[2] > 0;
-    cfg.cal[pos] = { ...c, at: Date.now() }; saveCfg();
+    cfg.cal[pos] = { ...c, at: Date.now(), player: who() }; saveCfg();
     msg(front === (pos === 'sterno') ? 'Calibrazione riuscita (' + Math.round(c.bend) + '° di inclinazione).' : 'Calibrazione salvata, ma il sensore sembra ' + (front ? 'davanti' : 'dietro') + ' o con l’etichetta verso il corpo. Controlla la posizione scelta.');
   } catch (e) { if (e && e.message) msg('Calibrazione non riuscita. ' + e.message); }
   calBuf = null; $('calbox').hidden = true; refresh();
@@ -189,6 +192,7 @@ async function toggleRec(solo) {
   const s = { id: Date.now(), player: $('player').value.trim() || 'Senza nome', mass: parseFloat($('mass').value.replace(',', '.')) || 0, fcmax: parseFloat($('fcmax').value) || 0, kind: solo ? 'time' : kind, clock: !solo && kind === 'movesense' ? 'sensor' : '', rate: moRate, pos: cfg.pos, mount: POS[cfg.pos].mount, cal: solo ? null : activeCal(), marks: [], shifts: [[0, null]], stops: [[0, null, 'prepartita']] };
   try { await saveSession(s); } catch (e) { return msg('Non posso salvare sul telefono: ' + e.message); }
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
+  remember();
   rec = { s, buf: [], aux: [], undo: [], n: 0, count: 0, quiet: 0, busy: 0, sec: [], t0: performance.now(), marks: [], timer: setInterval(flush, 3000) };
   keepAwake(); msg('Schermo acceso e app in primo piano: se blocchi il telefono la registrazione può fermarsi.'); refresh();
 }
@@ -239,6 +243,55 @@ function showMarks(s, r) {
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && rec) keepAwake(); else flush(); });
 addEventListener('beforeunload', e => { if (rec) e.preventDefault(); });
 
+/* ---------- giocatori ---------- */
+let players = []; try { players = JSON.parse(localStorage.getItem('players')) || []; } catch (e) {}
+const num = v => parseFloat(String(v).replace(',', '.')) || 0, getP = n => players.find(p => same(p.name, n));
+const savePlayers = () => { players.sort((a, b) => (b.last || 0) - (a.last || 0)); try { localStorage.setItem('players', JSON.stringify(players)); } catch (e) { msg('Non riesco a salvare i giocatori su questo dispositivo.'); } drawChips(); };
+function remember() {      // all'avvio di una registrazione aggiorna la scheda del giocatore
+  const n = who(); if (!n) return; let p = getP(n); if (!p) players.push(p = { name: n });
+  Object.assign(p, { mass: num($('mass').value) || p.mass || 0, fcmax: num($('fcmax').value) || p.fcmax || 0, pos: cfg.pos, last: Date.now() }); savePlayers();
+}
+function pick(p) {
+  $('player').value = p.name; $('mass').value = p.mass ? String(p.mass).replace('.', ',') : ''; $('fcmax').value = p.fcmax || '';
+  if (POS[p.pos] && p.pos !== 'dorso') { cfg.pos = p.pos; $('profile').value = cfg.pos; initSettings(); saveCfg(); } drawChips(); refresh();
+}
+function drawChips() { $('chips').replaceChildren(...players.slice(0, 8).map(p => { const b = el('button', 'chip', p.name); b.setAttribute('aria-pressed', same(p.name, who())); b.onclick = () => pick(p); return b; })); }
+const sessionsOf = async n => (await tx('sessions', 'readonly', o => o.getAll())).filter(s => !s.demo && same(s.player, n)).reverse();
+async function renderPlayers() {
+  const all = await tx('sessions', 'readonly', o => o.getAll()), box = $('plist'); box.replaceChildren(); $('pcard').hidden = true; $('pall').hidden = false;
+  if (!players.length) box.append(el('p', 'muted', 'Nessun giocatore. Aggiungine uno, o scrivi il nome quando avvii una registrazione.'));
+  players.forEach(p => { const n = all.filter(s => !s.demo && same(s.player, p.name)).length, b = el('button', 'row'); b.append(el('strong', '', p.name), el('span', 'muted', n === 1 ? '1 seduta' : n + ' sedute')); b.onclick = () => openPlayer(p); box.append(b); });
+}
+let curP = null;
+async function openPlayer(p) {
+  curP = p; $('pall').hidden = true; $('pcard').hidden = false; $('pmsg').hidden = true; $('ptitle').textContent = p.name || 'Nuovo giocatore'; $('pname').value = p.name; $('pmass').value = p.mass || ''; $('pfc').value = p.fcmax || ''; $('pdel').hidden = $('puse').hidden = !p.name;
+  const L = p.name ? await sessionsOf(p.name) : [], tb = $('psess'); tb.replaceChildren(); $('phist').hidden = !L.length;
+  L.forEach(s => { const m = s.sum || {}, r = (x, d) => m.min >= 1 && x != null ? n1(x / (d || 1)) : '–', mo = s.kind !== 'time', tr = el('tr'), b = el('button', 'link', new Date(s.id).toLocaleDateString('it-IT', { day: '2-digit', month: '2-digit', year: '2-digit' })); b.onclick = () => showReport(s.id); const th = el('th'); th.append(b);
+    tr.append(th, el('td', '', mo ? posOf(s) === 'sterno' ? 'sterno' : posOf(s) === 'fascia' ? 'fascia' : 'T1/T2' : 'solo min.'), el('td', '', m.min != null ? clock(m.min * 60) : '–'), el('td', '', mo ? r(m.acc, m.min) : '–'), el('td', '', mo ? r(m.dec, m.min) : '–'), el('td', '', mo ? r(m.load) : '–'), el('td', '', m.hr ? String(Math.round(m.hr)) : '–')); tb.append(tr); });
+}
+async function savePlayer() {
+  const n = $('pname').value.trim(), old = curP.name, say = t => { $('pmsg').textContent = t; $('pmsg').hidden = false; };
+  if (!n) return say('Scrivi un nome.'); const o = getP(n); if (o && o !== curP) return say('Esiste già un giocatore con questo nome.');
+  if (old && old !== n) for (const s of await sessionsOf(old)) { s.player = n; await saveSession(s); }
+  if (old && same($('player').value, old)) $('player').value = n;
+  Object.assign(curP, { name: n, mass: num($('pmass').value), fcmax: num($('pfc').value) }); if (!players.includes(curP)) { curP.last = Date.now(); players.push(curP); } savePlayers(); renderPlayers();
+}
+
+/* ---------- aggiornamento ---------- */
+async function latest_version() { const t = await (await fetch('sw.js?v=' + Date.now(), { cache: 'no-store' })).text(), m = /futsal-imu-(\d+)/.exec(t); return m ? +m[1] : 0; }
+async function updateApp() {
+  const say = t => { $('umsg').textContent = t; }; if (rec) return say('Prima termina la registrazione.');
+  $('update').disabled = true; say('Controllo…');
+  try {
+    const n = await latest_version(); if (n <= VERSION) { say('Hai già l’ultima versione.'); $('update').disabled = false; return; }
+    say('Scarico la versione ' + n + '…'); const reg = await navigator.serviceWorker.getRegistration(); if (!reg) return location.reload();
+    const done = new Promise(ok => { navigator.serviceWorker.addEventListener('controllerchange', ok, { once: true }); setTimeout(ok, 20000); });
+    await reg.update(); if (reg.installing || reg.waiting) await done;   // se è già scaricata basta ricaricare
+    if (rec) { $('update').disabled = false; return say('Versione scaricata: sarà attiva alla prossima apertura, dopo la registrazione.'); }   // mai ricaricare durante una partita
+    location.reload();
+  } catch (e) { say('Aggiornamento non riuscito: controlla la connessione e riprova.'); $('update').disabled = false; }
+}
+
 /* ---------- interfaccia ---------- */
 const msg = t => { $('msg').textContent = t; $('msg').hidden = !t; };
 const clock = s => { s = Math.max(0, Math.floor(s)); return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0'); };
@@ -274,7 +327,7 @@ setInterval(() => {
 function show(v) {
   document.querySelectorAll('main>section').forEach(s => s.hidden = s.id !== v);
   document.querySelectorAll('nav button').forEach(b => b.setAttribute('aria-current', b.dataset.v === v || (v === 'report' && b.dataset.v === 'list') ? 'page' : 'false'));
-  if (v === 'list') renderList(); scrollTo(0, 0);
+  if (v === 'list') renderList(); if (v === 'players') renderPlayers(); if (v === 'live') drawChips(); scrollTo(0, 0);
 }
 async function renderList() {
   const all = (await tx('sessions', 'readonly', o => o.getAll())).reverse(), box = $('sessions'); box.replaceChildren();
@@ -292,6 +345,7 @@ let cur = null;
 async function showReport(id) {
   const s = await tx('sessions', 'readonly', o => o.get(id)), { d, aux } = await loadData(id);
   const r = IMU.analyze(d, { ...thr(), ...cfg.prof[posOf(s)], rate: s.rate, mount: s.mount, cal: s.cal, shifts: s.shifts, stops: s.stops, clock: s.clock, mass: s.mass, total: s.imported || s.demo || !s.end ? 0 : (s.end - s.id) / 1000 }); cur = { s, d, aux, r }; show('report');
+  if (s.end) { const hh = IMU.heart(aux, r.time, 0, r.duration); s.sum = { min: r.time.eff / 60, acc: r.events.filter(e => e.type === 'acc').length, dec: r.events.filter(e => e.type === 'dec').length, load: r.load.perMin, hr: hh && hh.all ? hh.all.mean : 0 }; saveSession(s).catch(() => {}); }
   const of = t => r.events.filter(e => e.type === t), cod = of('cod'), max = (a, k) => a.length ? Math.max(...a.map(e => e[k])) : 0;
   $('rname').textContent = s.player;
   $('rmeta').textContent = new Date(s.id).toLocaleDateString('it-IT', { dateStyle: 'long' }) + ', durata ' + clock(r.duration) + ', ' + (s.kind === 'time' ? 'senza sensore di movimento' : (s.kind === 'movesense' ? 'Movesense, ' : '') + POS[posOf(s)].name + (s.cal ? ', calibrato' : ', non calibrato'));
@@ -392,6 +446,10 @@ function initSettings() {
     i.onchange = () => { const v = parseFloat(i.value); if (!(v > 0)) { i.value = box()[k]; return; } box()[k] = v; saveCfg(); };
   });
 }
+$('player').oninput = () => { drawChips(); refresh(); };
+$('padd').onclick = () => openPlayer({ name: '' }); $('psave').onclick = savePlayer; $('pback').onclick = renderPlayers; $('puse').onclick = () => { if (rec) return; pick(curP); show('live'); };
+$('pdel').onclick = () => { const b = $('pdel'); if (!sure(b, 'Tocca ancora per togliere', () => { b.textContent = 'Togli dall’elenco'; })) return; b.textContent = 'Togli dall’elenco'; players = players.filter(p => p !== curP); savePlayers(); renderPlayers(); };
+$('ver').textContent = VERSION; $('update').onclick = updateApp;
 $('connect').onclick = connect; $('rec').onclick = () => toggleRec(); $('mark').onclick = mark; document.querySelectorAll('[data-ev]').forEach(b => b.onclick = () => choose(b.dataset.ev)); $('solo').onclick = () => toggleRec(true); $('hrc').onclick = connectHR; $('field').onclick = toggleField; $('play').onclick = resume; $('undo').onclick = undo; document.querySelectorAll('[data-why]').forEach(b => b.onclick = () => stopPlay(b.dataset.why)); $('export').onclick = exportCSV; $('delete').onclick = remove;
 $('flip').onclick = async () => { cur.s.pos = posOf(cur.s) === 'sterno' ? 'fascia' : 'sterno'; cur.s.mount = POS[cur.s.pos].mount; await saveSession(cur.s); showReport(cur.s.id); };
 $('demo').onclick = () => store('Demo', IMU.simulate(10, cfg.rate, [[70, 85], [150, 158], [330, 345], [540, 556]]).data, { demo: true, mass: 70, pos: 'fascia', mount: '-z', shifts: [[0, 200], [290, 430], [500, 600]], stops: [[0, 4, 'prepartita'], [240, 300, 'intervallo'], [360, 385, 'timeout'], [395, 430, 'pausa']] });
@@ -402,5 +460,9 @@ $('calib').onclick = calibrate; $('calstop').onclick = () => { calRun++; };
 document.querySelectorAll('[data-pos]').forEach(b => b.onclick = () => { cfg.pos = b.dataset.pos; $('profile').value = cfg.pos; initSettings(); saveCfg(); refresh(); });
 document.querySelectorAll('nav button').forEach(b => b.onclick = () => show(b.dataset.v));
 initSettings(); refresh(); show('live');
+(async () => {     // primo avvio: ricava i giocatori dalle sedute già salvate
+  if (localStorage.getItem('players') === null) { (await tx('sessions', 'readonly', o => o.getAll())).filter(s => !s.demo && !s.imported && s.player && s.player !== 'Senza nome').forEach(s => { const p = getP(s.player); if (p) Object.assign(p, { mass: s.mass || p.mass, fcmax: s.fcmax || p.fcmax, last: s.id }); else players.push({ name: s.player, mass: s.mass || 0, fcmax: s.fcmax || 0, pos: posOf(s), last: s.id }); }); if (players.length) savePlayers(); }
+  if ('serviceWorker' in navigator) { const n = await latest_version(); if (n > VERSION && !rec) msg('È disponibile la versione ' + n + ': apri Soglie e tocca Aggiorna app.'); }
+})().catch(() => {});
 let rz; addEventListener('resize', () => { clearTimeout(rz); rz = setTimeout(() => { if (cur && !$('report').hidden) { showHeart(cur.s, cur.r, cur.aux); if (cur.s.kind !== 'time') { drawRose(cur.r); drawLoad(cur.r); drawTimeline(cur.r, cur.s); } } }, 150); });
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
