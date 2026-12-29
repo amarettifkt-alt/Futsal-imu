@@ -1,5 +1,5 @@
 'use strict';
-const VERSION = 19;   // uguale al numero in sw.js
+const VERSION = 20;   // uguale al numero in sw.js
 const $ = id => document.getElementById(id), { COLS } = IMU;
 const SVC = '0000ffe5-0000-1000-8000-00805f9a34fb', NOTIFY = '0000ffe4-0000-1000-8000-00805f9a34fb', WRITE = '0000ffe9-0000-1000-8000-00805f9a34fb';
 const RATE_CODE = { 50: 0x08, 100: 0x09 };
@@ -321,8 +321,15 @@ async function savePlayer() {
 
 /* ---------- aggiornamento ---------- */
 async function latest_version() { const t = await (await fetch('sw.js?v=' + Date.now(), { cache: 'no-store' })).text(), m = /futsal-imu-(\d+)/.exec(t); return m ? +m[1] : 0; }
+// All'apertura e al ritorno in primo piano, al massimo ogni 10 minuti. Senza rete non dice nulla.
+let checkedAt = 0;
+async function checkUpdate() {
+  if (rec || !('serviceWorker' in navigator) || Date.now() - checkedAt < 600e3) return;
+  try { const n = await latest_version(); checkedAt = Date.now(); if (n > VERSION && !rec) { $('updtxt').textContent = 'È disponibile la versione ' + n + ' dell’app.'; $('updbox').hidden = false; } } catch (e) {}
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') checkUpdate(); });
 async function updateApp() {
-  const say = t => { $('umsg').textContent = t; }; if (rec) return say('Prima termina la registrazione.');
+  const say = t => { $('umsg').textContent = t; if (!$('updbox').hidden) $('updtxt').textContent = t; }; if (rec) return say('Prima termina la registrazione.');
   $('update').disabled = true; say('Controllo…');
   try {
     const n = await latest_version(); if (n <= VERSION) { say('Hai già l’ultima versione.'); $('update').disabled = false; return; }
@@ -342,7 +349,7 @@ const el = (tag, cls, txt) => { const e = document.createElement(tag); if (cls) 
 function refresh() {
   $('connect').textContent = linked ? 'Scollega' : 'Collega sensore'; $('connect').disabled = !!rec;
   $('rec').disabled = !linked && !rec; $('rec').textContent = rec ? 'Fine partita e report' : 'Avvia registrazione'; $('rec').classList.toggle('stop', !!rec);
-  document.body.classList.toggle('recording', !!rec); document.body.classList.toggle('nolink', !!rec && rec.s.kind !== 'time' && !linked && !wantLink); if (rec) $('openbox').hidden = true; $('live-field').hidden = !rec; if (rec) drawField();
+  document.body.classList.toggle('recording', !!rec); document.body.classList.toggle('nolink', !!rec && rec.s.kind !== 'time' && !linked && !wantLink); if (rec) $('openbox').hidden = $('updbox').hidden = true; $('live-field').hidden = !rec; if (rec) drawField();
   const c = activeCal(); $('calib').disabled = !linked || !!rec;
   $('calstate').textContent = c ? 'Calibrato alle ' + new Date(c.at).toLocaleTimeString('it-IT', { timeStyle: 'short' }) + '. Ripeti se il sensore si sposta.' : 'Da calibrare, a sensore indossato.';
   document.querySelectorAll('[data-pos]').forEach(b => { b.setAttribute('aria-pressed', b.dataset.pos === cfg.pos); b.disabled = !!rec || !$('calbox').hidden; });
@@ -491,7 +498,7 @@ function initSettings() {
 $('player').oninput = () => { drawChips(); refresh(); };
 $('padd').onclick = () => openPlayer({ name: '' }); $('psave').onclick = savePlayer; $('pback').onclick = renderPlayers; $('puse').onclick = () => { if (rec) return; pick(curP); show('live'); };
 $('pdel').onclick = () => { const b = $('pdel'); if (!sure(b, 'Tocca ancora per togliere', () => { b.textContent = 'Togli dall’elenco'; })) return; b.textContent = 'Togli dall’elenco'; players = players.filter(p => p !== curP); savePlayers(); renderPlayers(); };
-$('ver').textContent = VERSION; $('update').onclick = updateApp;
+$('ver').textContent = VERSION; $('update').onclick = $('updnow').onclick = updateApp; $('updlater').onclick = () => { $('updbox').hidden = true; };
 $('connect').onclick = connect; $('rec').onclick = () => toggleRec(); $('mark').onclick = mark; document.querySelectorAll('[data-ev]').forEach(b => b.onclick = () => choose(b.dataset.ev)); $('solo').onclick = () => toggleRec(true); $('hrc').onclick = connectHR; $('field').onclick = toggleField; $('play').onclick = resume; $('undo').onclick = undo; document.querySelectorAll('[data-why]').forEach(b => b.onclick = () => stopPlay(b.dataset.why)); $('export').onclick = exportCSV; $('delete').onclick = remove;
 $('flip').onclick = async () => { cur.s.pos = posOf(cur.s) === 'sterno' ? 'fascia' : 'sterno'; cur.s.mount = POS[cur.s.pos].mount; await saveSession(cur.s); showReport(cur.s.id); };
 $('demo').onclick = () => store('Demo', IMU.simulate(10, cfg.rate, [[70, 85], [150, 158], [330, 345], [540, 556]]).data, { demo: true, mass: 70, pos: 'fascia', mount: '-z', shifts: [[0, 200], [290, 430], [500, 600]], stops: [[0, 4, 'prepartita'], [240, 300, 'intervallo'], [360, 385, 'timeout'], [395, 430, 'pausa']] });
@@ -505,7 +512,7 @@ initSettings(); refresh(); show('live');
 (async () => {     // primo avvio: ricava i giocatori dalle sedute già salvate
   if (localStorage.getItem('players') === null) { (await tx('sessions', 'readonly', o => o.getAll())).filter(s => !s.demo && !s.imported && s.player && s.player !== 'Senza nome').forEach(s => { const p = getP(s.player); if (p) Object.assign(p, { mass: s.mass || p.mass, fcmax: s.fcmax || p.fcmax, last: s.id }); else players.push({ name: s.player, mass: s.mass || 0, fcmax: s.fcmax || 0, pos: posOf(s), last: s.id }); }); if (players.length) savePlayers(); }
   await findOpen();
-  if ('serviceWorker' in navigator) { const n = await latest_version(); if (n > VERSION && !rec) msg('È disponibile la versione ' + n + ': apri Soglie e tocca Aggiorna app.'); }
+  await checkUpdate();
 })().catch(() => {});
 let rz; addEventListener('resize', () => { clearTimeout(rz); rz = setTimeout(() => { if (cur && !$('report').hidden) { showHeart(cur.s, cur.r, cur.aux); if (cur.s.kind !== 'time') { drawRose(cur.r); drawLoad(cur.r); drawTimeline(cur.r, cur.s); } } }, 150); });
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
