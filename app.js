@@ -1,5 +1,5 @@
 'use strict';
-const VERSION = 18;   // uguale al numero in sw.js
+const VERSION = 19;   // uguale al numero in sw.js
 const $ = id => document.getElementById(id), { COLS } = IMU;
 const SVC = '0000ffe5-0000-1000-8000-00805f9a34fb', NOTIFY = '0000ffe4-0000-1000-8000-00805f9a34fb', WRITE = '0000ffe9-0000-1000-8000-00805f9a34fb';
 const RATE_CODE = { 50: 0x08, 100: 0x09 };
@@ -80,7 +80,7 @@ async function linkMovesense(gatt) {
   linked = true; state('Movesense collegato', 'ok'); refresh();
 }
 function onGsp(ev) {
-  const now = performance.now(), v = ev.target.value; if (v.byteLength >= 4 && v.getUint8(0) === 1) { acks[v.getUint8(1)] = v.getUint16(2, true); return; }
+  const now = Date.now(), v = ev.target.value; if (v.byteLength >= 4 && v.getUint8(0) === 1) { acks[v.getUint8(1)] = v.getUint16(2, true); return; }
   gsp.push(v).forEach(q => {
     // orario del sensore portato sull'orologio del tablet: vale il ritardo minimo osservato, con lieve rilascio per la deriva
     const o = now - q[0]; clockOff = clockOff === null || Math.abs(o - clockOff) > 5000 ? o : Math.min(o, clockOff + 0.001);
@@ -94,7 +94,7 @@ async function subHR(gatt) {
   c.removeEventListener('characteristicvaluechanged', onHR); c.addEventListener('characteristicvaluechanged', onHR); await c.startNotifications(); hrOn = true;
 }
 function onHR(ev) {
-  const x = IMU.parseHR(ev.target.value); bpm = x.bpm; lastHr = performance.now();
+  const x = IMU.parseHR(ev.target.value); bpm = x.bpm; lastHr = Date.now();
   if (rec && bpm > 0) { const t = (lastHr - rec.t0) / 1000; for (let i = 0; i === 0 || i < x.rr.length; i += 3) rec.aux.push(t, IMU.HR, bpm, x.rr[i] || 0, x.rr[i + 1] || 0, x.rr[i + 2] || 0); }
 }
 async function connectHR() {
@@ -127,7 +127,7 @@ async function dropped() {
   while (wantLink && !linked) { state('Segnale perso, riprovo…', 'bad'); await wait(1000); if (!wantLink) break; try { await link(); } catch (e) {} }
 }
 function onData(ev) {
-  const now = performance.now(), v = ev.target.value;
+  const now = Date.now(), v = ev.target.value;
   for (let i = 0; i < v.byteLength; i++) buf.push(v.getUint8(i));
   while (buf.length >= 20) {
     if (buf[0] !== 0x55 || (buf[1] !== 0x61 && buf[1] !== 0x71)) { buf.shift(); continue; }
@@ -167,6 +167,7 @@ async function calibrate() {
 let rec = null, lock = null;
 async function keepAwake() { try { lock = await navigator.wakeLock.request('screen'); } catch (e) { if (rec) msg('Non riesco a tenere acceso lo schermo: disattiva lo spegnimento automatico.'); } }
 async function flush() {
+  if (rec && Date.now() - (rec.s.seen || 0) > 1000) { rec.s.seen = Date.now(); saveSession(rec.s).catch(() => {}); }   // ultimo istante certo, se l'app viene chiusa
   if (!rec || !(rec.buf.length || rec.aux.length)) return;
   const r = rec, data = new Float32Array(r.buf), aux = new Float32Array(r.aux); r.buf = []; r.aux = [];
   try { await saveChunk(r.s.id, r.n++, data, aux); } catch (e) { msg('Errore di salvataggio: spazio esaurito? (' + (e && e.message) + ')'); }
@@ -181,27 +182,27 @@ async function toggleRec(solo) {
   if (!rec && !solo && !activeCal() && !sure($('rec'), 'Tocca ancora: non calibrato', refresh)) return msg('Sensore non calibrato in questa posizione: le direzioni saranno meno precise.');
   if (rec) {
     if (!sure($('rec'), 'Tocca ancora: fine partita', refresh)) return;
-    const fin = (performance.now() - rec.t0) / 1000;
+    const fin = (Date.now() - rec.t0) / 1000;
     if (rec.s.stops.length === 1 && rec.s.stops[0][1] == null) rec.s.stops = [];   // cronometro mai avviato: vale tutta la seduta
     [...rec.s.shifts, ...rec.s.stops].forEach(x => { if (x[1] == null) x[1] = fin; });
     $('rec').disabled = true; await flush(); const r = rec; rec = null;
     r.s.end = Date.now(); r.s.marks = r.marks; await saveSession(r.s);
-    if (lock) lock.release().catch(() => {}); clearInterval(r.timer); refresh();
+    if (lock) lock.release().catch(() => {}); clearInterval(r.timer); stopGuard(); refresh();
     return showReport(r.s.id);
   }
   const s = { id: Date.now(), player: $('player').value.trim() || 'Senza nome', mass: parseFloat($('mass').value.replace(',', '.')) || 0, fcmax: parseFloat($('fcmax').value) || 0, kind: solo ? 'time' : kind, clock: !solo && kind === 'movesense' ? 'sensor' : '', rate: moRate, pos: cfg.pos, mount: POS[cfg.pos].mount, cal: solo ? null : activeCal(), marks: [], shifts: [[0, null]], stops: [[0, null, 'prepartita']] };
   try { await saveSession(s); } catch (e) { return msg('Non posso salvare sul telefono: ' + e.message); }
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
   remember();
-  rec = { s, buf: [], aux: [], undo: [], n: 0, count: 0, quiet: 0, busy: 0, sec: [], t0: performance.now(), marks: [], timer: setInterval(flush, 3000) };
-  keepAwake(); msg('Schermo acceso e app in primo piano: se blocchi il telefono la registrazione può fermarsi.'); refresh();
+  rec = { s, buf: [], aux: [], undo: [], n: 0, count: 0, quiet: 0, busy: 0, sec: [], t0: s.id, marks: s.marks, timer: setInterval(flush, 3000) };
+  startGuard(); keepAwake(); msg('Registrazione avviata. Tieni comunque lo schermo acceso: da spento il sensore può perdere dati.'); refresh();
 }
 // Due stati indipendenti: giocatore dentro/fuori (shifts) e gioco attivo/fermo (stops). La registrazione non si ferma mai.
 const WHY = { prepartita: 'prepartita', punizione: 'punizione', rigore: 'rigore', terra: 'giocatore a terra', fuori: 'palla fuori' /* solo vecchie sedute */, timeout: 'time-out', intervallo: 'intervallo', pausa: 'pausa lunga' }; // punizione, rigore, terra, fuori: solo vecchie sedute
 const onField = () => { const a = rec.s.shifts; return !!a.length && a[a.length - 1][1] == null; };
 const stopped = () => { const a = rec.s.stops, l = a[a.length - 1]; return l && l[1] == null ? l : null; };
 function change(fn) {
-  if (!rec) return; const now = (performance.now() - rec.t0) / 1000;
+  if (!rec) return; const now = (Date.now() - rec.t0) / 1000;
   rec.undo.push(JSON.stringify([rec.s.shifts, rec.s.stops])); if (rec.undo.length > 20) rec.undo.shift();
   fn(now); committed();
 }
@@ -211,7 +212,7 @@ const resume = () => { if (rec && stopped()) change(now => { stopped()[1] = now;
 const stopPlay = why => { if (rec && !(stopped() && stopped()[2] === why)) change(now => { const l = stopped(); if (l) l[1] = now; rec.s.stops.push([now, null, why]); }); };
 function undo() { if (!rec || !rec.undo.length) return; [rec.s.shifts, rec.s.stops] = JSON.parse(rec.undo.pop()); committed(); }
 function drawField() {
-  const now = (performance.now() - rec.t0) / 1000, a = rec.s.shifts, l = a[a.length - 1], on = onField(), st = stopped(), t = IMU.timing(a.length ? a : [[0, 0]], rec.s.stops, now), cur = t.turns[t.turns.length - 1];
+  const now = (Date.now() - rec.t0) / 1000, a = rec.s.shifts, l = a[a.length - 1], on = onField(), st = stopped(), t = IMU.timing(a.length ? a : [[0, 0]], rec.s.stops, now), cur = t.turns[t.turns.length - 1];
   $('field').className = on ? 'on' : 'off'; $('fstate').textContent = on ? 'In campo' : 'In panchina'; $('fact').textContent = on ? '⇄  Sostituzione: ESCE' : '⇄  Sostituzione: ENTRA';
   $('time').textContent = clock(on ? (cur && cur.end >= now - 0.01 ? cur.eff : 0) : now - (l ? l[1] : 0));
   $('meff').textContent = clock(t.eff); $('mfield').textContent = t.turns.length; $('mclock').textContent = clock(t.clock); $('mper').textContent = 'Gioco ' + t.period + '° tempo';
@@ -226,7 +227,7 @@ const EVT = { golfatto: 'Gol fatto', golsubito: 'Gol subito', tiro: 'Tiro', colp
 const evOf = m => typeof m === 'number' ? { t: m, k: '' } : m;      // le vecchie sedute hanno solo l'orario
 let evTimer = 0;
 function mark() {
-  if (!rec) return; rec.marks.push({ t: (performance.now() - rec.t0) / 1000, k: '' }); saveMarks();
+  if (!rec) return; rec.marks.push({ t: (Date.now() - rec.t0) / 1000, k: '' }); saveMarks();
   $('evbox').hidden = false; $('evask').textContent = 'Che cosa è successo?'; clearTimeout(evTimer); evTimer = setTimeout(closeEv, 8000); refresh();
 }
 function saveMarks() { rec.s.marks = rec.marks; saveSession(rec.s).catch(() => {}); }
@@ -240,7 +241,48 @@ function showMarks(s, r) {
     tr.append(el('th', '', EVT[m.k] || 'Segno'), el('td', '', t.period + 'T ' + clock(t.clock)), el('td', '', n >= 0 ? (n + 1) + '°, dopo ' + clock(cur ? cur.eff : 0) : 'in panchina'), td); b.append(tr);
   });
 }
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && rec) keepAwake(); else flush(); });
+document.addEventListener('visibilitychange', () => {
+  if (!rec) return; if (document.visibilityState !== 'visible') return flush();
+  keepAwake(); if (guard && guard.paused) guard.play().catch(() => {}); drawField();
+  const hole = (Date.now() - lastRx) / 1000; if (rec.s.kind !== 'time' && lastRx && hole > 3) msg('Minuti e turni sono salvi, ma il sensore non trasmette da ' + clock(hole) + '.');
+});
+addEventListener('pagehide', flush);
+/* ---------- protezione durante la partita ---------- */
+// Un suono non udibile fa considerare l'app "in riproduzione": Android tende a non sospenderla a schermo spento. Non è una garanzia.
+let guard = null;
+function startGuard() {
+  try {
+    if (!guard) {
+      const n = 8000, v = new DataView(new ArrayBuffer(44 + n * 2)), w = (o, t) => [...t].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+      w(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); w(8, 'WAVEfmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, n, true); v.setUint32(28, n * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); w(36, 'data'); v.setUint32(40, n * 2, true);
+      for (let i = 0; i < n; i++) v.setInt16(44 + i * 2, Math.round(40 * Math.sin(2 * Math.PI * 40 * i / n)), true);
+      guard = new Audio(URL.createObjectURL(new Blob([v], { type: 'audio/wav' }))); guard.loop = true;
+    }
+    guard.play().catch(() => {});
+    if ('mediaSession' in navigator) { navigator.mediaSession.metadata = new MediaMetadata({ title: 'Partita in registrazione', artist: 'Futsal IMU' }); ['pause', 'stop'].forEach(a => { try { navigator.mediaSession.setActionHandler(a, () => { if (rec) guard.play().catch(() => {}); }); } catch (e) {} }); }
+  } catch (e) {}
+  history.pushState({ rec: 1 }, '');
+}
+function stopGuard() { if (guard) guard.pause(); }
+addEventListener('popstate', () => { if (rec) { history.pushState({ rec: 1 }, ''); msg('Partita in corso: il tasto Indietro è bloccato. Per chiudere usa Fine partita.'); } });
+// Seduta rimasta aperta: app chiusa, tablet riavviato, pagina scaricata dalla memoria
+async function closeSession(s) {
+  const end = Math.max(s.seen || 0, s.id), T = (end - s.id) / 1000; if (s.stops && s.stops.length === 1 && s.stops[0][1] == null) s.stops = [];
+  [...(s.shifts || []), ...(s.stops || [])].forEach(x => { if (x[1] == null) x[1] = Math.max(x[0], T); }); s.end = end; await saveSession(s);
+}
+async function findOpen() {
+  const all = (await tx('sessions', 'readonly', o => o.getAll())).filter(s => !s.end && s.shifts); if (!all.length || rec) return;
+  const s = all.pop(); for (const o of all) await closeSession(o); if (Date.now() - s.id > 4 * 3600e3) return closeSession(s);
+  $('opentxt').textContent = 'Partita ancora aperta: ' + s.player + ', iniziata alle ' + new Date(s.id).toLocaleTimeString('it-IT', { timeStyle: 'short' }) + '.'; $('openbox').hidden = false;
+  $('goon').onclick = () => resumeSession(s); $('close').onclick = async () => { $('openbox').hidden = true; await closeSession(s); showReport(s.id); };
+}
+async function resumeSession(s) {
+  if (rec) return; startGuard(); $('openbox').hidden = true; show('live');
+  $('player').value = s.player === 'Senza nome' ? '' : s.player; $('mass').value = s.mass || ''; $('fcmax').value = s.fcmax || '';
+  const c = await tx('chunks', 'readonly', o => o.getAll(range(s.id)));
+  rec = { s, buf: [], aux: [], undo: [], n: c.length ? c[c.length - 1].n + 1 : 0, count: c.reduce((a, x) => a + x.data.length / COLS, 0), quiet: 0, busy: 0, sec: [], t0: s.id, marks: s.marks || [], timer: setInterval(flush, 3000) };
+  keepAwake(); refresh(); msg(s.kind === 'time' ? 'Partita ripresa: i minuti hanno continuato a contare.' : 'Partita ripresa: i minuti hanno continuato a contare. Ora ricollega il sensore.');
+}
 addEventListener('beforeunload', e => { if (rec) e.preventDefault(); });
 
 /* ---------- giocatori ---------- */
@@ -300,17 +342,17 @@ const el = (tag, cls, txt) => { const e = document.createElement(tag); if (cls) 
 function refresh() {
   $('connect').textContent = linked ? 'Scollega' : 'Collega sensore'; $('connect').disabled = !!rec;
   $('rec').disabled = !linked && !rec; $('rec').textContent = rec ? 'Fine partita e report' : 'Avvia registrazione'; $('rec').classList.toggle('stop', !!rec);
-  document.body.classList.toggle('recording', !!rec); $('live-field').hidden = !rec; if (rec) drawField();
+  document.body.classList.toggle('recording', !!rec); document.body.classList.toggle('nolink', !!rec && rec.s.kind !== 'time' && !linked && !wantLink); if (rec) $('openbox').hidden = true; $('live-field').hidden = !rec; if (rec) drawField();
   const c = activeCal(); $('calib').disabled = !linked || !!rec;
   $('calstate').textContent = c ? 'Calibrato alle ' + new Date(c.at).toLocaleTimeString('it-IT', { timeStyle: 'short' }) + '. Ripeti se il sensore si sposta.' : 'Da calibrare, a sensore indossato.';
   document.querySelectorAll('[data-pos]').forEach(b => { b.setAttribute('aria-pressed', b.dataset.pos === cfg.pos); b.disabled = !!rec || !$('calbox').hidden; });
   const ask = !!rec && !$('evbox').hidden; if (!rec) $('evbox').hidden = true; $('mark').hidden = !rec || ask; $('rec').hidden = ask;
   $('mark').textContent = 'Segna evento' + (rec && rec.marks.length ? ' (' + rec.marks.length + ')' : ''); $('player').disabled = $('mass').disabled = $('fcmax').disabled = !!rec;
-  $('solo').hidden = linked || !!rec; $('hrc').hidden = !!rec || (linked && kind === 'movesense'); $('hrc').textContent = wantHr ? 'Scollega fascia cardio' : 'Collega fascia cardio';
+  $('connect').disabled = !!rec && (linked || wantLink); $('solo').hidden = linked || !!rec; $('hrc').hidden = !!rec || (linked && kind === 'movesense'); $('hrc').textContent = wantHr ? 'Scollega fascia cardio' : 'Collega fascia cardio';
 }
-let lastCount = 0, lastTick = performance.now();
+let lastCount = 0, lastTick = Date.now();
 setInterval(() => {
-  const now = performance.now(), hz = (rx - lastCount) / (now - lastTick) * 1000; lastCount = rx; lastTick = now;
+  const now = Date.now(), hz = (rx - lastCount) / (now - lastTick) * 1000; lastCount = rx; lastTick = now;
   const live = latest && now - lastRx < 1500;
   $('hz').textContent = live ? Math.round(hz) + ' Hz' : '–'; $('hz').classList.toggle('warn', !!live && hz < moRate * .9);
   $('acc').textContent = live ? Math.hypot(latest[0], latest[1], latest[2]).toFixed(2).replace('.', ',') + ' g' : '–';
@@ -462,6 +504,7 @@ document.querySelectorAll('nav button').forEach(b => b.onclick = () => show(b.da
 initSettings(); refresh(); show('live');
 (async () => {     // primo avvio: ricava i giocatori dalle sedute già salvate
   if (localStorage.getItem('players') === null) { (await tx('sessions', 'readonly', o => o.getAll())).filter(s => !s.demo && !s.imported && s.player && s.player !== 'Senza nome').forEach(s => { const p = getP(s.player); if (p) Object.assign(p, { mass: s.mass || p.mass, fcmax: s.fcmax || p.fcmax, last: s.id }); else players.push({ name: s.player, mass: s.mass || 0, fcmax: s.fcmax || 0, pos: posOf(s), last: s.id }); }); if (players.length) savePlayers(); }
+  await findOpen();
   if ('serviceWorker' in navigator) { const n = await latest_version(); if (n > VERSION && !rec) msg('È disponibile la versione ' + n + ': apri Soglie e tocca Aggiorna app.'); }
 })().catch(() => {});
 let rz; addEventListener('resize', () => { clearTimeout(rz); rz = setTimeout(() => { if (cur && !$('report').hidden) { showHeart(cur.s, cur.r, cur.aux); if (cur.s.kind !== 'time') { drawRose(cur.r); drawLoad(cur.r); drawTimeline(cur.r, cur.s); } } }, 150); });

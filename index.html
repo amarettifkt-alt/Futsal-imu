@@ -64,9 +64,10 @@ body.recording{padding:0}.recording main{padding:16px 24px;max-width:none}.recor
 @media(min-width:720px){#evbox>div{grid-template-columns:repeat(6,1fr)}#evbox button{min-height:56px;font-size:17px}#evask{margin:0 0 4px}}
 #chips{display:flex;gap:8px;overflow-x:auto;margin:0 0 12px}#chips:empty{display:none}.chip{width:auto;flex:none;min-height:44px;border-radius:99px;padding:0 16px;font-weight:500}.link{border:0;background:none;padding:0;min-height:40px;width:auto;text-decoration:underline;font-weight:600}
 @media(min-width:720px){#plist{display:grid;grid-template-columns:1fr 1fr;gap:12px}#players #padd{max-width:320px}#pcard{max-width:860px}#upd{grid-column:1/-1}#update{max-width:320px}}
+.recording.nolink #connect{display:flex;order:3;grid-column:1/-1}#goon{background:var(--main);color:var(--on)}@media(min-width:720px){#live>#openbox{grid-column:1/-1}#live>#openbox:not([hidden])~.pre{grid-row:3/span 8}#live>#msg:not([hidden])~#openbox:not([hidden])~.pre{grid-row:4/span 8}}
 </style></head><body><main>
 <section id="live"><header><h1>Futsal IMU</h1><span id="link" class="pill" role="status">Non collegato</span></header>
-<p id="msg" class="note" role="alert" hidden></p>
+<p id="msg" class="note" role="alert" hidden></p><div id="openbox" class="note" role="alert" hidden><p id="opentxt" style="font-weight:600;margin:0 0 10px"></p><div class="two"><button id="goon">Riprendi</button><button id="close">Chiudi e salva</button></div></div>
 <div class="pre"><div style="display:grid;grid-template-columns:2fr 1fr 1fr;gap:10px"><label>Giocatore<input id="player" autocomplete="off" placeholder="Nome o numero"></label><label>Peso (kg)<input id="mass" inputmode="decimal" autocomplete="off"></label><label>FC max<input id="fcmax" inputmode="numeric" autocomplete="off"></label></div>
 <div id="chips" aria-label="Giocatori salvati"></div><div class="two" role="group" aria-label="Posizione del sensore"><button data-pos="fascia">Fascia, dietro</button><button data-pos="sterno">Sterno</button></div><p id="calstate" class="muted" style="margin:8px 0"></p>
 <div id="calbox" class="note" role="status" hidden><p id="caltxt" style="font-size:20px;font-weight:600;margin:0"></p><div id="calnum" style="font-size:64px;font-weight:700;line-height:1.1"></div><button id="calstop">Annulla</button></div>
