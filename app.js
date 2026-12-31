@@ -1,5 +1,5 @@
 'use strict';
-const VERSION = 24;   // uguale al numero in sw.js
+const VERSION = 25;   // uguale al numero in sw.js
 const $ = id => document.getElementById(id), { COLS } = IMU;
 const SVC = '0000ffe5-0000-1000-8000-00805f9a34fb', NOTIFY = '0000ffe4-0000-1000-8000-00805f9a34fb', WRITE = '0000ffe9-0000-1000-8000-00805f9a34fb';
 const RATE_CODE = { 50: 0x08, 100: 0x09 };
@@ -443,7 +443,7 @@ setInterval(() => {
 }, 1000);
 function show(v) {
   document.querySelectorAll('main>section').forEach(s => s.hidden = s.id !== v);
-  document.querySelectorAll('nav button').forEach(b => b.setAttribute('aria-current', b.dataset.v === v || (v === 'report' && b.dataset.v === 'list') ? 'page' : 'false'));
+  document.querySelectorAll('nav button').forEach(b => b.setAttribute('aria-current', b.dataset.v === v || ((v === 'report' || v === 'imp') && b.dataset.v === 'list') ? 'page' : 'false'));
   if (v === 'list') renderList(); if (v === 'players') renderPlayers(); if (v === 'live') drawChips(); scrollTo(0, 0);
 }
 async function renderList() {
@@ -461,15 +461,16 @@ async function store(player, d, extra) {
 let cur = null;
 async function showReport(id) {
   const s = await tx('sessions', 'readonly', o => o.get(id)), { d, aux } = await loadData(id);
-  const r = IMU.analyze(d, { ...thr(), ...cfg.prof[posOf(s)], rate: s.rate, mount: s.mount, cal: s.cal, shifts: s.shifts, stops: s.stops, clock: s.clock, mass: s.mass, total: s.imported || s.demo || !s.end ? 0 : (s.end - s.id) / 1000 }); cur = { s, d, aux, r }; show('report');
+  const r = IMU.analyze(d, { ...thr(), ...cfg.prof[posOf(s)], rate: s.rate, mount: s.mount, cal: s.cal, shifts: s.shifts, stops: s.stops, clock: s.clock, mass: s.mass, total: s.dur || (s.imported && s.kind !== 'time') || s.demo || !s.end ? s.dur || 0 : (s.end - s.id) / 1000 }); cur = { s, d, aux, r }; show('report');
   if (s.end) { const hh = IMU.heart(aux, r.time, 0, r.duration); if (hh) learnPeak(s, hh); s.sum = { min: r.time.eff / 60, acc: r.events.filter(e => e.type === 'acc').length, dec: r.events.filter(e => e.type === 'dec').length, load: r.load.perMin, hr: hh && hh.all ? hh.all.mean : 0 }; saveSession(s).catch(() => {}); }
   const of = t => r.events.filter(e => e.type === t), cod = of('cod'), max = (a, k) => a.length ? Math.max(...a.map(e => e[k])) : 0;
   $('rname').textContent = s.player;
-  $('rmeta').textContent = new Date(s.id).toLocaleDateString('it-IT', { dateStyle: 'long' }) + ', durata ' + clock(r.duration) + ' min' + ', ' + (s.kind === 'time' ? 'senza sensore di movimento' : (s.kind === 'movesense' ? 'Movesense, ' : '') + POS[posOf(s)].name + (s.cal ? ', calibrato' : ', non calibrato'));
+  $('rmeta').textContent = new Date(s.id).toLocaleDateString('it-IT', { dateStyle: 'long' }) + ', durata ' + clock(r.duration) + ' min' + ', ' + (s.kind === 'time' ? 'senza sensore di movimento' : (s.kind === 'movesense' ? 'Movesense, ' : s.kind === 'file' ? 'dati da file, ' : '') + POS[posOf(s)].name + (s.cal ? ', calibrato' : ', non calibrato'));
   $('flip').hidden = !!s.cal || s.kind === 'time'; $('report').classList.toggle('nomotion', s.kind === 'time'); showHeart(s, r, aux); showMarks(s, r);
   $('rdemo').hidden = !s.demo;
   const lost = 100 - r.received * 100, q = $('rquality');
-  q.textContent = 'Dati ricevuti ' + n1(r.received * 100) + '% a ' + Math.round(r.realRate) + ' Hz, ' + r.playGaps.length + ' interruzioni in campo.' + (lost > 5 ? ' Troppi dati persi: i conteggi sono sottostimati.' : '') + (s.kind !== 'time' && r.fresh < .7 ? ' Il sensore ripete i valori: solo ' + Math.round(r.fresh * r.realRate) + ' misure nuove al secondo. Conteggi, impatti e carico non sono affidabili.' : '') + (r.glitches ? ' Corretti ' + r.glitches + ' falsi picchi dovuti al cambio di scala del sensore.' : '');
+  q.textContent = 'Dati ricevuti ' + n1(r.received * 100) + '% a ' + Math.round(r.realRate) + ' Hz, ' + r.playGaps.length + ' interruzioni in campo.' + (lost > 5 ? ' Troppi dati persi: i conteggi sono sottostimati.' : '') + (s.kind !== 'time' && r.fresh < .7 ? ' Il sensore ripete i valori: solo ' + Math.round(r.fresh * r.realRate) + ' misure nuove al secondo. Conteggi, impatti e carico non sono affidabili.' : '') + (r.glitches ? ' Corretti ' + r.glitches + ' falsi picchi dovuti al cambio di scala del sensore.' : '') + (s.file && s.file.notes ? s.file.notes.map(x => ' ' + x).join('') : '');
+  $('unjoin').hidden = !(s.file && s.file.joined);
   q.classList.toggle('warn', lost > 5 || r.fresh < .7);
   const A = of('acc'), D = of('dec');
   $('nacc').textContent = A.length; $('pacc').textContent = A.length ? 'picco ' + n1(max(A, 'peak')) + ' m/s²' : '';
@@ -571,9 +572,83 @@ $('ver').textContent = VERSION; $('restgo').onclick = measureRest; $('peakclr').
 ['pfc', 'pborn', 'prest'].forEach(i => { $(i).oninput = cardZones; });
 $('update').onclick = $('updnow').onclick = updateApp; $('updlater').onclick = () => { $('updbox').hidden = true; };
 $('connect').onclick = connect; $('rec').onclick = () => toggleRec(); $('mark').onclick = mark; document.querySelectorAll('[data-ev]').forEach(b => b.onclick = () => choose(b.dataset.ev)); $('solo').onclick = () => toggleRec(true); $('hrc').onclick = connectHR; $('field').onclick = toggleField; $('play').onclick = resume; $('undo').onclick = undo; document.querySelectorAll('[data-why]').forEach(b => b.onclick = () => stopPlay(b.dataset.why)); $('export').onclick = exportCSV; $('delete').onclick = remove;
-$('flip').onclick = async () => { cur.s.pos = posOf(cur.s) === 'sterno' ? 'fascia' : 'sterno'; cur.s.mount = POS[cur.s.pos].mount; await saveSession(cur.s); showReport(cur.s.id); };
+$('flip').onclick = async () => { if (cur.s.kind === 'file') { cur.s.mount = cur.s.mount[0] === '-' ? cur.s.mount.slice(1) : '-' + cur.s.mount; cur.s.pos = posOf(cur.s) === 'sterno' ? 'fascia' : 'sterno'; await saveSession(cur.s); return showReport(cur.s.id); } cur.s.pos = posOf(cur.s) === 'sterno' ? 'fascia' : 'sterno'; cur.s.mount = POS[cur.s.pos].mount; await saveSession(cur.s); showReport(cur.s.id); };
 $('demo').onclick = () => store('Demo', IMU.simulate(10, cfg.rate, [[70, 85], [150, 158], [330, 345], [540, 556]]).data, { demo: true, mass: 70, pos: 'fascia', mount: '-z', shifts: [[0, 200], [290, 430], [500, 600]], stops: [[0, 4, 'prepartita'], [240, 300, 'intervallo'], [360, 385, 'timeout'], [395, 430, 'pausa']] });
-$('file').onchange = async e => { const f = e.target.files[0]; if (!f) return; $('lmsg').hidden = true; try { const d = IMU.parseText(await f.text(), cfg.rate), n = d.length / COLS, hz = Math.max(1, Math.round((n - 1) / (d[(n - 1) * COLS] || 1))); await store(f.name.replace(/\.\w+$/, ''), d, { imported: true, rate: Math.abs(hz - cfg.rate) < cfg.rate * .3 ? cfg.rate : hz }); msg(hz < 40 ? 'File registrato a circa ' + hz + ' Hz: troppo pochi per un’analisi affidabile.' : ''); } catch (x) { $('lmsg').textContent = x.message; $('lmsg').hidden = false; } e.target.value = ''; };
+/* ---------- importazione da altri sensori ---------- */
+let imp = null;      // { tabs, map, r, games, touched }
+const comma = (x, n) => x.toFixed(n).replace('.', ','), fromComma = v => parseFloat(String(v).replace(',', '.'));
+async function freeId(id) { while (await tx('sessions', 'readonly', o => o.get(id))) id++; return id; }
+async function importOwn(tab) {
+  const { d, aux, id, ...o } = IMUFile.own(tab), old = id && await tx('sessions', 'readonly', x => x.get(id)); if (old) { await showReport(id); return; }
+  const s = { ...o, id: id || await freeId(Date.now()), imported: true }; s.end = s.id + Math.round(s.dur * 1000); await saveSession(s); await saveChunk(s.id, 0, d, aux); await showReport(s.id);
+}
+async function openFiles(files) {
+  const box = $('lmsg'); box.hidden = false; box.textContent = 'Lettura del file…'; await wait(30);
+  try {
+    const tabs = []; for (const f of files) tabs.push(IMUFile.read(await f.text(), f.name));
+    const mine = tabs.filter(t => t.own); if (mine.length) { for (const t of mine) await importOwn(t); box.hidden = true; return; }
+    const all = await tx('sessions', 'readonly', o => o.getAll());
+    imp = { tabs, map: IMUFile.guess(tabs), games: all.filter(s => s.kind === 'time' && s.end).reverse(), touched: false }; box.hidden = true; drawImport(); show('imp'); check(true);
+  } catch (e) { box.textContent = e.message; box.hidden = false; }
+}
+const IMPKEYS = [['t', 'Tempo'], ['ax', 'Accelerazione X'], ['ay', 'Accelerazione Y'], ['az', 'Accelerazione Z'], ['gx', 'Giroscopio X'], ['gy', 'Giroscopio Y'], ['gz', 'Giroscopio Z'], ['hr', 'Battito']];
+const fill = (sel, L, v) => { sel.replaceChildren(...L.map(([k, t]) => { const o = el('option', '', t); o.value = k; return o; })); sel.value = v; };
+function drawImport() {
+  const { tabs, map, games } = imp, L = [['', 'Nessuna'], ...tabs.flatMap((T, k) => T.cols.map((c, i) => [k + ',' + i, (tabs.length > 1 ? (k + 1) + ': ' : '') + (c || 'colonna ' + (i + 1))]))];
+  $('ifile').textContent = tabs.map(t => t.name).join(' + ');
+  $('iselects').replaceChildren(...IMPKEYS.concat(tabs.length > 1 ? [['tg', 'Tempo del giroscopio']] : []).map(([k, t]) => { const l = el('label', '', t), s = el('select'); fill(s, L, map[k] ? map[k].join() : ''); s.onchange = () => { map[k] = s.value ? s.value.split(',').map(Number) : null; check(); }; l.append(s); return l; }));
+  const units = o => [['', 'Automatica'], ...Object.keys(o).map(k => [k, IMUFile.NAMES[k]])]; fill($('iau'), units(IMUFile.A_UNIT), ''); fill($('igu'), units(IMUFile.W_UNIT), '');
+  $('irate').value = ''; $('icols').open = !['t', 'ax', 'ay', 'az', 'gx', 'gy', 'gz'].every(k => map[k]);
+  $('ipos').value = cfg.pos; $('iaxis').value = POS[cfg.pos].mount; $('iname').value = who();
+  fill($('igame'), [['', 'Nessuna: uso solo il file'], ...games.map(s => [String(s.id), new Date(s.id).toLocaleString('it-IT', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) + ', ' + s.player])], '');
+}
+let checking = 0;
+function check(first) { const run = ++checking; $('igo').disabled = true; $('ichecks').replaceChildren(line('wait', 'Controllo dei dati in corso…')); setTimeout(() => { if (run !== checking || !imp) return;
+  try { imp.r = IMUFile.build(imp.tabs, imp.map, { rate: num($('irate').value) }); } catch (e) { imp.r = { ok: false, checks: [{ level: 'stop', text: e.message }] }; }
+  const r = imp.r; imp.jumps = r.d ? IMUFile.jumps(r.d) : []; if (first && r.d) pickGame(); if (!r.ok) $('icols').open = true; align(); }, 30); }
+const line = (lv, text) => { const li = el('li', lv); li.append(el('b', '', { ok: 'A posto', warn: 'Attenzione', stop: 'Bloccato', wait: 'Attendi' }[lv]), el('span', '', text)); return li; };
+// Inizio del file sull'orologio della partita, in secondi
+function clockOff2(s) { const r = imp.r; if (!r.abs) return null; if (r.abs === 'data') return r.start - s.id / 1000; const d = new Date(s.id); d.setHours(0, 0, 0, 0); let o = d / 1000 + r.start - s.id / 1000; if (o > 43200) o -= 86400; if (o < -43200) o += 86400; return o; }
+const lenOf = s => (s.end - s.id) / 1000, game = () => imp.games.find(s => String(s.id) === $('igame').value);
+// Se il file ha data e ora, propone la partita che si sovrappone
+function pickGame() { const s = imp.games.find(g => { const o = clockOff2(g); return o !== null && o < lenOf(g) && o + imp.r.dur > 0; }) || (!imp.r.abs && imp.games.find(g => Date.now() - g.end < 864e5 && imp.r.dur > lenOf(g) * .6)); $('igame').value = s ? String(s.id) : ''; method(); }
+function method() { const s = game(); if (!s || !imp.r.d) return; $('ialign').value = clockOff2(s) !== null ? 'clock' : imp.jumps.length && (s.marks || []).length ? 'jump' : 'same'; }
+function align() {
+  const s = game(), r = imp.r, L = [...r.checks], how = $('ialign').value; let off = 0, note = ''; $('inamebox').hidden = !!s; $('ialignbox').hidden = !s; $('ioff').disabled = how !== 'hand'; imp.cal = null;
+  if (s && r.d) {
+    const m = (s.marks || []).map(evOf)[0], c = clockOff2(s);
+    if (how === 'same') note = 'Vale solo se hai avviato i due dispositivi nello stesso istante.';
+    if (how === 'clock') { if (c === null) L.push({ level: 'stop', text: 'Il file non contiene data e ora: scegli un altro allineamento.' }); else { off = c; note = 'Uso l’ora scritta nel file. Se era un altro telefono, può sbagliare di qualche secondo.'; } }
+    if (how === 'jump') { if (!imp.jumps.length) L.push({ level: 'stop', text: 'Non trovo i 3 salti nel file: scegli un altro allineamento.' }); else if (!m) L.push({ level: 'stop', text: 'In quella partita non c’è un evento segnato al primo salto: scegli un altro allineamento.' }); else { off = m.t - imp.jumps[0]; note = 'Salti nel file a ' + clock(imp.jumps[0]) + ', primo evento sul tablet a ' + clock(m.t) + '. Precisione: circa 1 secondo.'; } }
+    if (how === 'hand') { off = fromComma($('ioff').value); note = 'Secondi tra l’avvio sul tablet e l’inizio del file. Negativo se il sensore è partito prima.'; if (isNaN(off)) { off = 0; L.push({ level: 'stop', text: 'Scrivi un numero di secondi.' }); } } else $('ioff').value = comma(off, 1);
+    const T = lenOf(s), play = IMU.timing(s.shifts, s.stops, T).play, tot = play.reduce((q, [a, b]) => q + b - a, 0), cov = play.reduce((q, [a, b]) => q + Math.max(0, Math.min(b, off + r.dur) - Math.max(a, off)), 0), k = tot ? cov / tot : 0;
+    L.push({ level: k < .1 ? 'stop' : k < .95 ? 'warn' : 'ok', text: 'Il file copre il ' + Math.round(k * 100) + '% dei minuti in campo.' + (k < .95 ? ' Controlla l’allineamento.' : '') });
+  }
+  const ax = $('iaxis').value; $('iaxisnote').textContent = 'Serve a distinguere avanti e indietro. Con l’etichetta verso l’esterno di solito è Z, ma dipende dalla marca.';
+  if (ax === 'file' && r.d) { const p = IMUFile.poses(r.d, r.rate); if (!p) L.push({ level: 'stop', text: 'Non trovo la calibrazione nel file: servono 3 secondi fermo in piedi, poi 3 secondi fermo piegato di circa 45°.' }); else try { imp.cal = IMU.calibrate(p.up, p.bent); L.push({ level: 'ok', text: 'Calibrazione trovata a ' + clock(p.at) + ', inclinazione ' + Math.round(imp.cal.bend) + '°.' }); } catch (e) { L.push({ level: 'stop', text: e.message }); } }
+  imp.off = off; imp.notes = L.filter(x => x.level === 'warn').map(x => x.text); $('ioffnote').textContent = note;
+  const order = { stop: 0, warn: 1, ok: 2 }; $('ichecks').replaceChildren(...L.sort((a, b) => order[a.level] - order[b.level]).map(x => line(x.level, x.text)));
+  $('igo').disabled = L.some(x => x.level === 'stop'); $('igo').textContent = s ? 'Unisci e crea report' : 'Crea report';
+}
+async function saveImport() {
+  const { r, off } = imp, s = game(), ax = $('iaxis').value, pos = $('ipos').value, info = { kind: 'file', rate: r.rate, pos, mount: imp.cal ? 'z' : ax, cal: imp.cal, clock: r.each ? 'sensor' : '', file: { name: imp.tabs.map(t => t.name).join(' + '), notes: imp.notes, joined: !!s } }; $('igo').disabled = true;
+  try {
+    if (s) {
+      const T = lenOf(s), n = r.d.length / COLS; let a = 0, b = n; while (a < n && r.d[a * COLS] + off < 0) a++; while (b > a && r.d[(b - 1) * COLS] + off > T) b--;
+      const d = r.d.slice(a * COLS, b * COLS); for (let i = 0; i < d.length; i += COLS) d[i] += off;
+      const has = (await loadData(s.id)).aux.length, aux = []; if (!has) for (let i = 0; i < r.aux.length; i += 6) { const t = r.aux[i] + off; if (t >= 0 && t <= T) aux.push(t, ...r.aux.slice(i + 1, i + 6)); }
+      await saveChunk(s.id, 1e6, d, Float32Array.from(aux)); await saveSession({ ...s, ...info }); imp = null; return showReport(s.id);
+    }
+    const id = await freeId(r.abs === 'data' ? Math.round(r.start * 1000) : Date.now()), p = getP($('iname').value) || {}, x = maxOf(p);
+    await saveSession({ id, end: id + Math.round(r.dur * 1000), player: $('iname').value.trim() || 'Senza nome', mass: p.mass || 0, fcmax: x.v, fcsrc: x.src, fcest: x.src === 'stimata', fcrest: p.rest || 0, marks: [], imported: true, ...info });
+    await saveChunk(id, 0, r.d, r.aux); imp = null; showReport(id);
+  } catch (e) { $('ichecks').prepend(line('stop', 'Salvataggio non riuscito: ' + e.message)); $('igo').disabled = false; }
+}
+$('file').onchange = async e => { const f = [...e.target.files]; if (f.length) await openFiles(f); e.target.value = ''; };
+['iau', 'igu'].forEach(i => { $(i).onchange = () => { imp.map[i === 'iau' ? 'aUnit' : 'gUnit'] = $(i).value; check(); }; }); $('irate').onchange = () => check();
+$('ipos').onchange = () => { if (!imp.touched) $('iaxis').value = POS[$('ipos').value].mount; align(); }; $('iaxis').onchange = () => { imp.touched = true; align(); };
+$('igame').onchange = () => { method(); align(); }; $('ialign').onchange = () => align(); $('ioff').oninput = () => align(); $('iback').onclick = () => { imp = null; checking++; show('list'); }; $('igo').onclick = saveImport;
+$('unjoin').onclick = async () => { const b = $('unjoin'), t = 'Togli i dati del sensore'; if (!sure(b, 'Tocca ancora: restano minuti ed eventi', () => { b.textContent = t; })) return; b.textContent = t; const { file, cal, ...s } = cur.s; await tx('chunks', 'readwrite', o => o.delete([s.id, 1e6])); await saveSession({ ...s, cal: null, kind: 'time', clock: '' }); showReport(s.id); };
 $('reset').onclick = () => { cfg.prof[$('profile').value] = thr(); saveCfg(); initSettings(); };
 $('profile').value = cfg.pos; $('profile').onchange = initSettings;
 $('calib').onclick = calibrate; $('calstop').onclick = () => { calRun++; };

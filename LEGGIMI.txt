@@ -1,4 +1,4 @@
-FUTSAL IMU, versione 24 - installazione
+FUTSAL IMU, versione 25 - installazione
 1. Pubblica tutti i file di questa cartella su un sito https (GitHub Pages, Netlify o simili). Aprendo index.html dai file del tablet il Bluetooth non funziona.
 2. Apri l'indirizzo in Chrome su Android, poi menu > Installa app.
 3. Chiudi le app dei produttori (WitMotion, Movesense, Polar) prima di collegare i sensori.
@@ -6,7 +6,9 @@ FUTSAL IMU, versione 24 - installazione
 
 Sensori: WitMotion WT9011DCL; Movesense con firmware 2.3 o successivo; fasce cardio Bluetooth standard (es. Polar H10).
 Senza sensori: "Solo minutaggio".
+Altri sensori: esporta i dati grezzi e usa Sedute > Importa file.
 Movesense e fasce cardio sono stati provati solo con sensori simulati.
 
 analysis.js  algoritmo e soglie
+import.js    lettura di file da altri sensori (CSV, JSON Movesense), senza interfaccia: riusabile in altre app
 app.js       Bluetooth, registrazione, archivio, schermate
