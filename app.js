@@ -1,5 +1,5 @@
 'use strict';
-const VERSION = 23;   // uguale al numero in sw.js
+const VERSION = 24;   // uguale al numero in sw.js
 const $ = id => document.getElementById(id), { COLS } = IMU;
 const SVC = '0000ffe5-0000-1000-8000-00805f9a34fb', NOTIFY = '0000ffe4-0000-1000-8000-00805f9a34fb', WRITE = '0000ffe9-0000-1000-8000-00805f9a34fb';
 const RATE_CODE = { 50: 0x08, 100: 0x09 };

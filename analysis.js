@@ -151,14 +151,16 @@
       const kept = [];
       cand.sort((x, y) => y.comp - x.comp).forEach(e => { if (!kept.some(k => Math.min(k.t + k.dur, e.t + e.dur) - Math.max(k.t, e.t) > 0.5 * Math.min(k.dur, e.dur))) kept.push(e); });
       events.push(...kept);
-      [1, -1].forEach(s => runs(i => s * Y[i] > o.turnRate && M[i] > o.moving, tt, 0.15).forEach(([p, q]) => {
+      [1, -1].forEach(s => { let done = -1; runs(i => s * Y[i] > o.turnRate && M[i] > o.moving, tt, 0.15).forEach(([p, q]) => {
+        if (p <= done) return;   // già compreso nelle code della svolta precedente: è la stessa svolta
         let ang = 0, peak = 0;
         // l'angolo include le code sotto soglia fino a 1/4 della soglia
         while (p > 0 && s * Y[p - 1] > o.turnRate / 4) p--;
         while (q < m - 1 && s * Y[q + 1] > o.turnRate / 4) q++;
+        done = q;
         for (let i = p + 1; i <= q; i++) { ang += s * Y[i] * (tt[i] - tt[i - 1]); peak = Math.max(peak, s * Y[i]); }
         if (ang >= o.turnAngle) events.push({ type: 'cod', t: tt[p], dur: tt[q] - tt[p], angle: ang, peak, side: s > 0 ? 'sx' : 'dx' });
-      }));
+      }); });
     });
     const all = events.splice(0); events.push(...all.filter(e => inPlay(e.t + e.dur / 2)).sort((x, y) => x.t - y.t));
     const impacts = raw.filter(e => inPlay(e.t)); if (o.total - last > 1) gaps.push({ t: last, dur: o.total - last });
